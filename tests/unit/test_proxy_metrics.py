@@ -6,9 +6,7 @@ Tests the calculation of proxy metrics for model monitoring.
 
 import sys
 
-import pytest
 import pandas as pd
-import numpy as np
 from src.analytics.proxy_metrics import (
     compute_probability_entropy,
     compute_prediction_distribution_stats,

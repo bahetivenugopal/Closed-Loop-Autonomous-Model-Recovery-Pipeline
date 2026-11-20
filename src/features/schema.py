@@ -5,9 +5,8 @@ SINGLE SOURCE OF TRUTH for feature definitions, column ordering, data types,
 and validation across training, inference, monitoring, and evaluation.
 """
 
-from typing import List, Dict, Tuple, Any, Optional
+from typing import List, Dict, Tuple
 import pandas as pd
-import numpy as np
 import logging
 
 logger = logging.getLogger(__name__)

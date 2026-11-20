@@ -17,10 +17,8 @@ class DriftLogger:
     """
     Log all drift injection events.
 
-    Enables:
-    - Reproducibility (know exactly what drift was injected when)
-    - Analysis (correlate drift with system response)
-    - Debugging (understand why retraining was triggered)
+    Records what drift was injected and when, so a run can be reproduced and compared with
+    the system's response (scripts/scenarios/evaluation_audit.py counts the events).
     """
 
     def __init__(self, log_path: str = "/app/monitoring/drift_injections/drift_log.json"):
@@ -48,7 +46,7 @@ class DriftLogger:
         Log a drift injection event.
 
         Args:
-            drift_type: Type of drift (covariate_shift, population_shift, concept_drift)
+            drift_type: covariate_shift_scaling, covariate_shift_location or population_shift
             affected_features: Features modified
             magnitude: Strength of drift (e.g., 1.3 for 30% increase)
             reason: Why this drift was injected (e.g., "Simulated economic improvement")
@@ -75,32 +73,6 @@ class DriftLogger:
             json.dump(log_data, f, indent=2)
 
         logger.info(f"Logged drift event: {drift_type} on {affected_features}")
-
-    def get_recent_events(self, hours: int = 24) -> List[Dict]:
-        """Get drift events from last N hours."""
-        if not self.log_path.exists():
-            return []
-
-        with open(self.log_path, "r") as f:
-            log_data = json.load(f)
-
-        events = log_data.get("drift_events", [])
-
-        # Filter by time
-        cutoff = datetime.now().timestamp() - (hours * 3600)
-        recent = [e for e in events if datetime.fromisoformat(e["timestamp"]).timestamp() >= cutoff]
-
-        return recent
-
-    def get_all_events(self) -> List[Dict]:
-        """Get all drift events."""
-        if not self.log_path.exists():
-            return []
-
-        with open(self.log_path, "r") as f:
-            log_data = json.load(f)
-
-        return log_data.get("drift_events", [])
 
 
 # Singleton

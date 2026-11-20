@@ -8,14 +8,12 @@ import os
 import pytest
 import pandas as pd
 import numpy as np
-from pathlib import Path
 import tempfile
 import shutil
 
 # Set environment variables for test execution
 os.environ["TESTING"] = "true"
 os.environ["MLFLOW_TRACKING_URI"] = "http://mock-mlflow:5000"
-os.environ["DATABASE_URL"] = "postgresql://mock:mock@localhost:5432/mock"
 
 
 def pytest_configure(config):
@@ -25,7 +23,6 @@ def pytest_configure(config):
     """
     os.environ["TESTING"] = "true"
     os.environ["MLFLOW_TRACKING_URI"] = "http://mock-mlflow:5000"
-    os.environ["DATABASE_URL"] = "postgresql://mock:mock@localhost:5432/mock"
 
 
 @pytest.fixture
@@ -136,10 +133,3 @@ def numerical_features():
         "NumberOfTime60_89DaysPastDueNotWorse",
         "NumberOfDependents",
     ]
-
-
-@pytest.fixture
-def sample_predictions_array():
-    """Sample predictions array for proxy metrics tests."""
-    np.random.seed(42)
-    return np.random.binomial(1, 0.1, 300).astype("int64")

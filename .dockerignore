@@ -4,6 +4,7 @@ __pycache__/
 *$py.class
 *.so
 .Python
+.venv/
 venv/
 env/
 ENV/
@@ -11,15 +12,11 @@ ENV/
 .mypy_cache/
 .pytest_cache/
 
-# Data (source CSVs excluded, use COPY in Dockerfile for specific files)
-data/processed/
-
-# MLflow artifacts (mounted as volume)
+# MLflow registry and artifacts (bind-mounted at runtime)
 mlflow/
 
 # Git
 .git/
-.git/hooks/
 .gitignore
 .gitattributes
 
@@ -33,28 +30,22 @@ mlflow/
 .DS_Store
 Thumbs.db
 
-# Testing (exclude test files but keep setup scripts)
+# Tests (not part of the images)
 tests/
 
-# Documentation (exclude docs but keep README for reference)
+# Documentation (README kept)
 docs/
 *.md
 !README.md
 
-# Logs
+# Logs and coverage
 *.log
-test-unit-output.log
-integration_test_output.txt
 .coverage
 coverage.xml
 
 # Environment
 .env
 .env.local
-
-# Makefile backups
-Makefile.backup
-make
 
 # Temporary files
 *.bak

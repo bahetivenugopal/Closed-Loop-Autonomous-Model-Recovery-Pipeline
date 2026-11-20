@@ -1,266 +1,150 @@
 # API Reference
 
-Source of truth: [`src/api_mlflow.py`](../src/api_mlflow.py). The request/response shapes below are
-the Pydantic models defined in that file.
+Source of truth: [`src/api_mlflow.py`](../src/api_mlflow.py) (FastAPI, Pydantic models).
 
-## Base URL
-
-```
-http://localhost:8000
-```
-
-Interactive Swagger UI: `http://localhost:8000/docs`
-
----
+Base URL `http://localhost:8000` · interactive docs (Swagger UI) at `http://localhost:8000/docs`.
 
 ## Request correlation
 
-Every request passes through a correlation middleware:
+Every response carries an `X-Request-ID` header: the one you sent, or a generated
+`req_<12 hex>`. It is stored with the prediction, so a log line, a database row and a client call
+can be matched.
 
-* If you send an `X-Request-ID` header, it is reused.
-* If you don't, the API generates one (`req_<12 hex chars>`).
-* The value is echoed back in the `X-Request-ID` response header and stored alongside the
-  prediction, so a log line, a database row and a client-side trace can be tied together.
+## Which model answers
+
+The API serves the MLflow model `credit-risk-model` in stage `Production`, loading that exact
+version and its decision threshold together. Before answering `/predict` or `/model/info` it asks
+the registry for the current Production version **at most every `MODEL_REFRESH_SECONDS`**
+(default 30). When the version changed (a promotion or rollback) it reloads in place; no restart.
 
 ---
-
-## Endpoints
 
 ### `GET /`
 
-Service identification.
-
 ```json
-{
-  "service": "Credit Risk Prediction API",
-  "version": "3.1.0",
-  "phase": "3 - Monitoring",
-  "status": "healthy",
-  "model_version": "1"
-}
+{ "service": "Credit Risk Prediction API", "version": "3.1.0", "status": "healthy", "model_version": "2" }
 ```
-
----
 
 ### `GET /health`
 
-**Liveness** probe — fast and non-blocking. Always returns `200`; read `status` to judge health.
-`model_version` is `null` and `status` is `"unhealthy"` when no model is loaded.
+Liveness: always `200`; read `status` (`healthy` / `unhealthy`) and `model_loaded`.
 
 ```json
-{
-  "status": "healthy",
-  "model_loaded": true,
-  "model_version": "1",
-  "model_stage": "Production",
-  "predictions_logged": 0,
-  "message": null
-}
+{ "status": "healthy", "model_loaded": true, "model_version": "2", "model_stage": "Production", "message": null }
 ```
-
-> `predictions_logged` is currently always `0` — it is a placeholder field, not a live counter.
-> Use `GET /monitoring/stats` for real prediction volume.
-
----
 
 ### `GET /ready`
 
-**Readiness** probe — verifies the two things needed to actually serve traffic: a loaded model, and
-reachable storage (a `SELECT 1` against PostgreSQL, falling back to a writable
-`monitoring/predictions` directory).
-
-Returns `200` when ready:
+Readiness: `200` only when a model is loaded **and** PostgreSQL answers (`SELECT 1`). Predictions
+are stored only in PostgreSQL, so without it the API reports not ready instead of answering
+requests it cannot log.
 
 ```json
 {
-  "status": "ready",
-  "ready": true,
-  "model_loaded": true,
-  "model_version": "1",
-  "model_stage": "Production",
-  "storage_accessible": true,
+  "status": "ready", "ready": true, "model_loaded": true, "model_version": "2",
+  "model_stage": "Production", "storage_accessible": true,
   "checks": { "model_loaded": true, "storage_accessible": true },
   "message": "Service is ready to serve predictions"
 }
 ```
 
-Returns `503` when not ready, with the reason in `detail`.
-
----
+`503` otherwise, with the reason in `detail`, e.g.
+`"Service not ready: Prediction storage (PostgreSQL) is not accessible"`.
 
 ### `GET /model/info`
 
-Metadata for the model currently being served, read from the MLflow Model Registry.
+The model being served, from the registry.
 
 ```json
 {
   "model_name": "credit-risk-model",
-  "model_version": "1",
+  "model_version": "2",
   "model_stage": "Production",
-  "model_uri": "models:/credit-risk-model/Production",
-  "run_id": "a1b2c3d4e5f6...",
-  "creation_timestamp": 1737000000000,
-  "last_updated_timestamp": 1737000000000
+  "decision_threshold": 0.16,
+  "model_uri": "models:/credit-risk-model/2",
+  "run_id": "5cf382ecb82447f6acf5b47235f6952f",
+  "creation_timestamp": 1795110233305,
+  "last_updated_timestamp": 1795110271682
 }
 ```
 
-**Status codes:** `200` OK · `503` Model not loaded
-
----
+`decision_threshold` is the probability cut-off stored with that model (0.5 if a model has none
+stored); see [evaluation_gates.md](evaluation_gates.md#decision-threshold-not-a-gate).
+`503` when no model is loaded.
 
 ### `POST /predict`
 
-Single prediction. Before serving, the API checks the registry for a newer `Production` version and
-hot-reloads it if one exists — no restart needed after a promotion.
-
-**Request** — all 10 features are required, in any key order:
+All 10 features are required (any key order). Validation: `age` 18–120, `MonthlyIncome` ≥ 0, every
+count ≥ 0; violations return `422` naming the field.
 
 ```json
 {
-  "RevolvingUtilizationOfUnsecuredLines": 0.766127,
-  "age": 45,
-  "NumberOfTime30_59DaysPastDueNotWorse": 2,
-  "DebtRatio": 0.802982,
-  "MonthlyIncome": 9120.0,
-  "NumberOfOpenCreditLinesAndLoans": 13,
-  "NumberOfTimes90DaysLate": 0,
-  "NumberRealEstateLoansOrLines": 6,
-  "NumberOfTime60_89DaysPastDueNotWorse": 0,
+  "RevolvingUtilizationOfUnsecuredLines": 0.766127, "age": 45,
+  "NumberOfTime30_59DaysPastDueNotWorse": 2, "DebtRatio": 0.802982, "MonthlyIncome": 9120.0,
+  "NumberOfOpenCreditLinesAndLoans": 13, "NumberOfTimes90DaysLate": 0,
+  "NumberRealEstateLoansOrLines": 6, "NumberOfTime60_89DaysPastDueNotWorse": 0,
   "NumberOfDependents": 2
 }
 ```
 
-**Validation rules:** `age` must be 18–120; `MonthlyIncome` ≥ 0; all count fields ≥ 0. Violations
-return `422`.
-
-**Response**
-
 ```json
 {
-  "prediction": 0,
-  "probability": 0.0872,
-  "model_version": "1",
-  "prediction_id": "pred_20260115_143022_918233",
-  "timestamp": "2026-01-15T14:30:22.918233",
-  "request_id": "req_4f2a9c7b1e03"
+  "prediction": 1,
+  "probability": 0.342,
+  "model_version": "2",
+  "prediction_id": "pred_20261119_154513_460387",
+  "timestamp": "2026-11-19T15:45:13.464086",
+  "request_id": "req_fe0e2929b078"
 }
 ```
 
-* `prediction` — `0` = no default risk, `1` = default risk
-* `probability` — probability of default (class 1)
-* `prediction_id` — format `pred_<YYYYmmdd>_<HHMMSS>_<microseconds>`. **Keep this**: it is the key
-  you submit ground truth against later via `POST /labels`.
+* `probability`: probability of default; `prediction`: `1` when `probability >= decision_threshold`.
+* Keep `prediction_id`: ground truth is submitted against it (`POST /labels`).
+* A request takes about 50 ms on a laptop.
 
-**Status codes:** `200` OK · `422` Invalid input · `500` Prediction failed · `503` Model not loaded
-
-> There is no batch endpoint and no per-request model-version override. To score many rows, loop
-> over `POST /predict` — see
-> [`scripts/generate_fake_predictions.py`](../scripts/generate_fake_predictions.py).
-
----
+Status codes: `200` · `422` invalid input · `500` prediction failed (generic message, no internals)
+· `503` model not loaded. There is no batch endpoint; the traffic generator loops over this one.
 
 ### `POST /labels`
 
-Submit the ground-truth outcome for an earlier prediction. This is how delayed feedback enters the
-system. Writes are idempotent — re-submitting the same `prediction_id` updates the existing row.
-
-**Request**
+Ground truth for an earlier prediction (idempotent: re-sending updates the row).
 
 ```json
-{
-  "prediction_id": "pred_20260115_143022_918233",
-  "true_label": 1,
-  "label_source": "manual",
-  "prediction_timestamp": "2026-01-15T14:30:22.918233"
-}
+{ "prediction_id": "pred_20261119_154513_460387", "true_label": 1, "label_source": "manual" }
 ```
 
-`label_source` and `prediction_timestamp` are optional (`label_source` defaults to `"manual"`).
-
-**Response**
-
-```json
-{
-  "status": "success",
-  "prediction_id": "pred_20260115_143022_918233",
-  "true_label": 1,
-  "message": "Label recorded successfully"
-}
-```
-
-**Status codes:** `200` OK · `422` Invalid input · `500` Failed to record label
-
----
+`label_source` (default `manual`) and `prediction_timestamp` are optional. Response:
+`{"status": "success", "prediction_id": "...", "true_label": 1, "message": "Label recorded successfully"}`.
+Status codes: `200` · `422` · `500`.
 
 ### `GET /monitoring/stats`
 
-Summary statistics over logged predictions.
+Quick summary of logged predictions (the monitoring job does the real drift analysis).
+
+| `status` | When |
+|---|---|
+| `ok` | Predictions in the last 30 days: `total_predictions` plus `recent_100` (count, `positive_rate`, probability mean/std of the newest 100) |
+| `no_recent_predictions` | Predictions exist but none in the last 30 days; `total_predictions` given |
+| `no_predictions` | Nothing logged yet |
 
 ```json
 {
-  "total_predictions": 1250,
-  "recent_100": {
-    "count": 100,
-    "positive_rate": 0.08,
-    "probability_mean": 0.1234,
-    "probability_std": 0.0921
-  },
+  "status": "ok",
+  "total_predictions": 8147,
+  "recent_100": { "count": 100, "positive_rate": 0.19, "probability_mean": 0.076, "probability_std": 0.082 },
   "note": "For detailed monitoring, see monitoring job results"
 }
 ```
-
-When nothing has been logged yet:
-
-```json
-{ "status": "no_predictions", "message": "No predictions logged yet" }
-```
-
-**Status codes:** `200` OK · `500` Failed to compute statistics
 
 ---
 
 ## Errors
 
-Error bodies are deliberately generic — stack traces, file paths and credentials are logged
-server-side but never returned to the caller.
+Bodies are generic: stack traces, paths and credentials are logged server-side only.
+`422` lists the invalid fields; `500` says `Prediction failed` / `Failed to record label`; `503`
+says `Model not loaded` or names the failed readiness check.
 
-```json
-// 422 Validation Error (FastAPI/Pydantic, includes field detail)
-{ "detail": [ { "loc": ["body", "age"], "msg": "ensure this value is >= 18" } ] }
+## Not included
 
-// 503 Model Not Loaded
-{ "detail": "Model not loaded" }
-
-// 500 Internal Error
-{ "detail": "Prediction failed" }
-```
-
----
-
-## Where predictions are stored
-
-Predictions are written to the **PostgreSQL `predictions` table**, with the full feature vector in a
-`JSONB` column so evaluation can replay historical requests exactly. Labels go to the `labels`
-table, keyed on `prediction_id`. See [database.md](database.md).
-
----
-
-## Authentication & rate limiting
-
-Not enabled. CORS origins come from the `ALLOWED_ORIGINS` environment variable (default `*`). For
-production, add token auth (`HTTPBearer`) and rate limiting (`slowapi`).
-
----
-
-## Runtime
-
-Served by **Uvicorn** (`uvicorn src.api_mlflow:app --host 0.0.0.0 --port 8000`), single worker in the
-default Compose setup.
-
----
-
-## Related
-
-* [troubleshooting.md](troubleshooting.md)
-* [architecture.md](architecture.md)
-* [database.md](database.md)
+No authentication or rate limiting (local project); CORS origins come from `ALLOWED_ORIGINS`
+(default `*`). Served by Uvicorn, one worker.

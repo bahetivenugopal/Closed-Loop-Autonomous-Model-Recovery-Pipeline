@@ -1,22 +1,21 @@
 [flake8]
 max-line-length = 100
+# "./name" excludes only the top-level folder (a bare name would also skip src/<name>/)
 exclude =
-     .git,
+    .git,
     __pycache__,
-    venv,
     .venv,
+    venv,
     build,
     dist,
-    scripts,
-    airflow,
-    tests,
-    docs,
-    monitoring,
     htmlcov,
+    ./airflow,
+    ./docs,
+    ./monitoring,
+    ./scripts,
+    ./tests,
     *.md
 
-
-; # Error codes to ignore
 ignore =
     E203,
     E266,
@@ -28,8 +27,4 @@ per-file-ignores =
     __init__.py:F401,F403
     conftest.py:F401,F403
 
-; # Complexity
 max-complexity = 15
-
-; # Docstring
-docstring-convention = google

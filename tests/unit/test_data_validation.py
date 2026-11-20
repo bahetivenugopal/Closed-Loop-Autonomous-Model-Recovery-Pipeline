@@ -5,9 +5,8 @@ Ensures data schemas are enforced and breaking changes are caught.
 """
 
 import pytest
-import pandas as pd
 import pandera as pa
-from pandera import Column, DataFrameSchema, Check
+from pandera import Column, DataFrameSchema
 import sys
 
 sys.path.append("/app")

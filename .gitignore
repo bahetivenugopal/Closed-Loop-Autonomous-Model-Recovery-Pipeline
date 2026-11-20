@@ -11,31 +11,27 @@ build/
 .pytest_cache/
 
 # Virtual environments
+.venv/
 venv/
 env/
 ENV/
 
-# Data - Runtime outputs only (source CSVs are tracked)
-data/processed/*.pkl
-data/processed/*.csv
+# Model pickles are runtime outputs (the dataset in data/ is tracked)
 *.pkl
 
-# MLflow - Exclude tracking data but keep setup
-mlflow/mlruns/
+# MLflow registry and artifacts (runtime)
 mlflow/mlflow.db
 mlflow/artifacts/
 
-# Monitoring - Exclude runtime outputs but keep directory structure
-monitoring/predictions/
-monitoring/labels/
-monitoring/metrics/monitoring_results/
+# Monitoring runtime outputs (the base reference in monitoring/reference/ is tracked)
 monitoring/reports/drift_reports/
 monitoring/retraining/decisions/
+monitoring/drift_injections/
+monitoring/reference/model_v*/
+monitoring/.scenario_lock
 
 # Logs & test output
 *.log
-test-unit-output.log
-integration_test_output.txt
 coverage.xml
 .coverage
 
@@ -52,7 +48,6 @@ coverage.xml
 .DS_Store
 Thumbs.db
 
-# Git internals
-.git/hooks/
+# Backups
 *.bak
 *.backup

@@ -1,5 +1,5 @@
 """
-Integration test suite for Phase 4: Production Data Storage Hardening.
+Integration test suite for production data storage hardening.
 
 Verifies:
 1. Prediction persistence and retrieval in PostgreSQL.

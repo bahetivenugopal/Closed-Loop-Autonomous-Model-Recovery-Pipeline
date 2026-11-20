@@ -1,344 +1,124 @@
-# Self-Healing MLOps Pipeline - Architecture
+# Architecture
 
-## High-Level System Architecture
+A credit-risk model (scikit-learn random forest on Kaggle's "Give Me Some Credit", 10 numeric
+features, ~7% defaults) wrapped in a closed loop that notices when incoming data changes,
+retrains, decides whether the new model is really better, and switches to it without a restart.
+
+## The loop
 
 ```mermaid
-graph TB
-    subgraph "Data Ingestion"
-        A[User Requests] --> B[FastAPI Service]
-    end
-
-    subgraph "Prediction Layer"
-        B --> C[Production Model]
-        C --> D[Prediction Logger]
-        D --> E[(PostgreSQL<br/>predictions)]
-    end
-
-    subgraph "Monitoring Layer - Phase 3"
-        F[Monitoring Scheduler] --> G[Load Predictions]
-        G --> H{Sufficient Samples?}
-        H -->|No| I[Wait]
-        H -->|Yes| J[Proxy Metrics]
-        H -->|Yes| K[Drift Detection]
-        J --> L[Results Storage]
-        K --> L
-    end
-
-    subgraph "Retraining Layer - Phase 4"
-        M[Retraining Trigger] --> N{Drift Significant?}
-        N -->|Yes| O[Train Shadow Model]
-        O --> P[Evaluation Gate]
-        P --> Q{All Gates Pass?}
-        Q -->|Yes| R[Promote to Production]
-        Q -->|No| S[Archive & Log]
-    end
-
-    subgraph "Storage Layer"
-        T[(Reference Data)]
-        U[(MLflow Registry)]
-        V[(Labels Store)]
-    end
-
-    E -.-> G
-    L -.-> M
-    T -.-> K
-    V -.-> O
-    R --> U
-
-    style B fill:#4CAF50
-    style C fill:#2196F3
-    style F fill:#FF9800
-    style O fill:#9C27B0
-    style P fill:#F44336
+flowchart LR
+    U[Loan applications] -->|POST /predict| API[FastAPI service<br/>Production model]
+    API -->|prediction + features| PG[(PostgreSQL<br/>predictions, labels)]
+    L[Ground-truth labels<br/>POST /labels] --> PG
+    MON[Monitoring job<br/>every 5 min] -->|last 24 h, current version| PG
+    MON -->|compare| REF[(Reference baseline<br/>of the Production version)]
+    MON -->|drift share >= 30%| TRIG[Retraining trigger<br/>Airflow REST API]
+    TRIG --> DAG[Airflow DAG<br/>retraining_pipeline]
+    DAG -->|train + replay| GATE{Evaluation gate<br/>7 checks}
+    GATE -->|pass| PROMO[Promote in MLflow<br/>+ write new baseline]
+    GATE -->|fail| REJ[Reject: shadow archived]
+    PROMO -->|registry check every 30 s| API
+    PROMO --> REF
 ```
 
-## Phase-by-Phase Flow
+1. **Serve.** `src/api_mlflow.py` serves the MLflow model in stage `Production`. Each prediction is
+   stored with its full feature vector (JSONB), the serving model version and a timestamp. The 0/1
+   answer uses the model's own decision threshold (see [evaluation_gates.md](evaluation_gates.md)).
+   The API looks for a new Production version at most every `MODEL_REFRESH_SECONDS` and reloads
+   it in place.
+2. **Monitor.** `src/orchestration/scheduler.py` runs `src/monitoring/monitoring_job.py` every
+   `MONITORING_INTERVAL` seconds. It takes the last 24 hours of predictions **served by the current
+   Production version** and compares them, feature by feature, with **that version's reference
+   baseline** using Evidently. Results go to `monitoring_metrics` and to a JSON summary (plus an
+   HTML report when drift is found) in `monitoring/reports/drift_reports/`.
+3. **Trigger.** `src/orchestration/retraining_trigger.py` starts the Airflow DAG through its REST
+   API when at least `DRIFT_TRIGGER_THRESHOLD` of the features drift, unless switched off
+   (`DRIFT_AUTO_RETRAIN`), debounced (one trigger per `DRIFT_TRIGGER_DEBOUNCE_MINUTES`) or a run
+   is already active. The run is recorded with `trigger_reason='drift_alert'`. The DAG also runs
+   weekly (`scheduled`) and on demand (`manual`).
+4. **Retrain.** The DAG `retraining_pipeline` checks there are enough labels, trains a *shadow*
+   model on the oldest 70% of labelled traffic, and replays the Production and shadow models on the
+   newest 30% (identical rows).
+5. **Decide.** `EvaluationGate` applies seven checks; the first failure rejects. Every decision is
+   stored in `retraining_decisions`.
+6. **Promote and settle.** On a pass, `ModelPromoter` moves the shadow model to Production and
+   writes its reference baseline to `monitoring/reference/model_v<N>/`. From then on monitoring
+   compares new traffic with the data the new model was validated on, so drift stops being
+   reported once the model is adapted: the loop settles instead of retraining again.
 
-### Phase 1-2: Foundation
-```mermaid
-graph LR
-    A[Training Data] --> B[Model Training]
-    B --> C[MLflow Registry]
-    C --> D[Production Model]
-    D --> E[FastAPI Service]
-    E --> F[User Predictions]
-```
+## Retraining DAG
 
-### Phase 3: Monitoring
-```mermaid
-graph TD
-    A[Predictions] --> B[Prediction Logger]
-    B --> C{Sample Count ≥ 200?}
-    C -->|No| D[Wait for Data]
-    C -->|Yes| E[Compute Proxy Metrics]
-    C -->|Yes| F[Detect Drift]
-    E --> G[Log Results]
-    F --> G
-    G --> H[PostgreSQL monitoring_metrics<br/>+ drift HTML/JSON reports]
-
-    I[Frozen Reference Data] -.-> F
-```
-
-### Phase 4: Self-Healing
 ```mermaid
 flowchart TD
-    A[Triggers<br/>• Scheduled<br/>• Drift Observed<br/>• Manual] --> B[Check Retraining Conditions]
-
-    B --> C{Sufficient Labeled Data<br/>+ Coverage?}
-    C -- No --> Z[Skip Retraining<br/>Log Decision]
-
-    C -- Yes --> D[Train Shadow Model<br/>Temporal Split]
-
-    D --> E{Training Aborted?}
-    E -- Yes --> Z
-    E -- No --> F[Replay-Based Evaluation<br/>Prod vs Shadow]
-
-    F --> G{First Deployment?}
-    G -- Yes --> K[Auto-Promote]
-
-    G -- No --> H[Evaluation Gate<br/>Multi-Criteria]
-
-    H --> I{Gate Passed?}
-    I -- Yes --> K[Promote to Production]
-    I -- No --> J[Reject Shadow Model]
-
-    K --> L[Log Promotion]
-    J --> L
-    Z --> L
-
+    A[check_retraining_needed<br/>>= 200 labels, >= 30% coverage] -->|no| S[skip_retraining]
+    A -->|yes| B[train_shadow_model<br/>temporal 70/30 split]
+    B -->|too few labelled eval rows| X[skip recorded<br/>remaining tasks skipped]
+    B --> C[evaluate_models_replay<br/>both models, same rows]
+    C --> D{run_evaluation_gate}
+    D -->|all 7 pass| P[promote_shadow_model<br/>+ new baseline]
+    D -->|any fails| R[reject_shadow_model]
 ```
 
-## Component Interactions
+* One run at a time (`max_active_runs=1`); later triggers queue.
+* `check_retraining_needed` records `train` or `skip`; the gate records `promote` or `reject`.
+  Each row stores the trigger reason, the Production and shadow versions, label coverage and the
+  drift context. `model_versions` links each new version to its decision (`decision_id`).
+* Failures that are about data (not enough labelled rows) end the run as `success` with the
+  remaining tasks skipped; real errors fail the task (no retries: they would fail the same way).
 
-### Prediction Flow
-```mermaid
-sequenceDiagram
-    participant User
-    participant API
-    participant Model
-    participant Logger
-    participant Storage
+## Why the baseline belongs to the model version
 
-    User->>API: POST /predict
-    API->>Model: get_prediction(features)
-    Model-->>API: prediction, probability
-    API->>Logger: log_prediction()
-    Logger->>Storage: INSERT into predictions (features as JSONB)
-    API-->>User: prediction response (with prediction_id)
-```
+A drift check needs a reference: "different from what?" The initial model's reference is a frozen
+sample of its training data (`monitoring/reference/reference_data.csv`, tracked, hash-verified in
+CI). After a promotion that reference is wrong: the new model was built for the drifted data, and
+comparing today's traffic with the old distribution would report drift forever and keep
+retraining. So each promoted model gets its own baseline: the rows of its evaluation window, the
+newest labelled traffic it was proven on. (Its training window is not used: it is the oldest 70% of
+the data and, right after a drift, still holds pre-drift rows, so new traffic would keep looking
+"drifted" against it.)
 
-### Monitoring Flow
-```mermaid
-sequenceDiagram
-    participant Scheduler
-    participant MonitoringJob
-    participant Storage
-    participant Analytics
-    participant MLflow
+## Storage
 
-    Scheduler->>MonitoringJob: trigger (every 5min)
-    MonitoringJob->>Storage: load_predictions(24h)
-    Storage-->>MonitoringJob: predictions_df
+| What | Where |
+|---|---|
+| Predictions (features as JSONB), labels, monitoring rows, retraining decisions, model lineage | PostgreSQL `mlops` database ([database.md](database.md)) |
+| Model runs, metrics, versions, stages, artifacts (incl. each shadow's reference rows) | MLflow (`./mlflow`: SQLite registry + artifact files) |
+| Reference baselines | `monitoring/reference/` (base) and `monitoring/reference/model_v<N>/` |
+| Drift summaries and reports | `monitoring/reports/drift_reports/` (newest 50 kept) |
+| Decision audit records (JSON, incl. every gate's numbers) | `monitoring/retraining/decisions/` |
 
-    MonitoringJob->>MonitoringJob: check sample count
+## Design decisions
 
-    alt Sufficient samples
-        MonitoringJob->>Analytics: compute_proxy_metrics()
-        Analytics-->>MonitoringJob: metrics
+* **Predictions keep their features.** Storing the full feature vector makes it possible to replay
+  past traffic against any model, which is how the gate compares models on identical rows.
+* **Labels arrive later.** Ground truth is joined by `prediction_id` whenever it arrives; only
+  labelled rows are used for training and evaluation.
+* **Shadow first, then a gate.** A new model never serves traffic before it has beaten the current
+  one on the same data. A rejection is a normal, successful outcome.
+* **The trigger starts work; the gate decides.** Drift is a reason to look, not proof that a new
+  model is better.
+* **Configuration in one place.** Every threshold is an environment variable read by
+  `src/config.py` (see the README's configuration table).
 
-        MonitoringJob->>Analytics: detect_drift()
-        Analytics-->>MonitoringJob: drift_results
+## Simulation and its limits
 
-        MonitoringJob->>MLflow: log_results()
-        MonitoringJob->>Storage: save_json()
-    else Insufficient samples
-        MonitoringJob->>MonitoringJob: skip analysis
-    end
-```
+Traffic comes from `scripts/generate_fake_predictions.py` and the scenario script: rows of the
+Kaggle dataset, sent through the real API, with drift injected into the features (phase 1–3 of the
+generator, or the scenario's covariate/population shifts) and the row's own outcome stored as its
+label for a share of requests.
 
-### Retraining Flow
-```mermaid
-sequenceDiagram
-    participant Trigger
-    participant Trainer
-    participant EvalGate
-    participant MLflow
-    participant Production
+**Limitation:** feature drift is injected on top of each row while the row keeps its original
+outcome. The drift is therefore mostly noise with respect to the label, so a retrained model wins
+partly by learning to rely less on the distorted features rather than by learning a new real
+relationship. The loop (detect → retrain → gate → promote → settle) is demonstrated faithfully; the
+size of the improvement is not evidence about real economic drift. The `population` scenario
+changes the share of defaulters instead, which feature monitoring barely sees: in real systems
+that is caught through labels (scheduled retraining), not drift detection.
 
-    Trigger->>Trainer: retrain_needed()
-    Trainer->>Trainer: train_shadow_model()
-    Trainer->>MLflow: log to Staging
+## Deployment
 
-    Trainer->>EvalGate: evaluate(prod, shadow)
-
-    EvalGate->>EvalGate: check_all_gates()
-
-    alt All gates pass
-        EvalGate->>MLflow: promote to Production
-        MLflow->>Production: update model
-        EvalGate-->>Trigger: success
-    else Any gate fails
-        EvalGate->>MLflow: archive shadow
-        EvalGate-->>Trigger: rejected (reason)
-    end
-```
-
-## Data Flow
-
-### Prediction Data Flow
-```mermaid
-graph LR
-    A[Input Features] --> B[API Validation]
-    B --> C[Model Inference]
-    C --> D[Prediction + Probability]
-    D --> E[Response to User]
-    D --> F[Prediction Logger]
-    F --> G[(PostgreSQL predictions)]
-
-    style B fill:#FFC107
-    style G fill:#03A9F4
-```
-
-### Label Data Flow (Delayed)
-```mermaid
-graph TD
-    A[Day 1: Prediction Made] --> B[prediction_id created]
-    B --> C[Row in predictions table]
-
-    D[Day 180: Label Arrives] --> E[POST /labels, match by prediction_id]
-    E --> F[labels table, idempotent upsert]
-    F --> G[Enable True Evaluation]
-
-    C -.->|waiting| E
-
-    style A fill:#4CAF50
-    style D fill:#FF9800
-```
-
-## Storage Architecture
-
-```mermaid
-graph TB
-    subgraph "PostgreSQL (source of truth)"
-        A[predictions<br/>Append-only, JSONB features]
-        C[labels<br/>Idempotent upsert]
-    end
-
-    subgraph "File Storage"
-        B[reference_data.csv<br/>IMMUTABLE + SHA-256]
-    end
-
-    subgraph "MLflow Storage"
-        D[Experiments]
-        E[Model Registry]
-        F[Artifacts]
-    end
-
-    subgraph "Monitoring Storage"
-        G[(monitoring_metrics table)]
-        H[reports/drift_reports/<br/>*.html + *.json]
-    end
-
-    I[API] --> A
-    J[Bootstrap Script] --> B
-    K[POST /labels] --> C
-
-    L[Training] --> D
-    L --> E
-    L --> F
-
-    M[Monitoring Job] --> G
-    M --> H
-
-    style B fill:#F44336
-    style A fill:#4CAF50
-    style E fill:#2196F3
-```
-
-## Deployment Architecture
-
-```mermaid
-graph TB
-    subgraph "Docker Compose Stack"
-        A[MLflow Server<br/>Port 5000]
-        B[API Service<br/>Port 8000]
-        C[monitoring-job<br/>Scheduler]
-        D[Airflow<br/>Port 8081]
-    end
-
-    subgraph "Shared Volumes"
-        E[mlflow/]
-        F[monitoring/]
-        G[data/]
-    end
-
-    A --- E
-    B --- E
-    B --- F
-    C --- F
-    D --- E
-
-    H[User Requests] --> B
-
-    style A fill:#FF9800
-    style B fill:#4CAF50
-    style C fill:#2196F3
-    style D fill:#9C27B0
-```
-
-## Key Design Decisions
-
-### 1. Append-Only Predictions (with full feature vectors)
-- **Why:** Immutable audit trail; storing the features, not just the score, is what makes
-  replay-based evaluation possible
-- **Benefits:** No data loss, exact replay of historical requests against any model version
-- **Tradeoff:** Storage grows over time (a JSONB blob per prediction)
-
-### 2. Frozen Reference Data
-- **Why:** Statistical validity
-- **Benefits:** Comparable drift detection
-- **Tradeoff:** Manual updates only
-
-### 3. Delayed Labels
-- **Why:** Real-world constraint
-- **Benefits:** Realistic evaluation gate
-- **Tradeoff:** Can't evaluate immediately
-
-### 4. Shadow Model Validation
-- **Why:** Safe deployment
-- **Benefits:** No production degradation
-- **Tradeoff:** Higher infrastructure cost
-
-### 5. Multi-Criteria Gates
-- **Why:** Comprehensive evaluation
-- **Benefits:** Prevents false promotions
-- **Tradeoff:** Complex logic
-
-## Technology Stack
-
-| Component | Technology | Purpose |
-|-----------|-----------|---------|
-| **API** | FastAPI | High-performance predictions |
-| **Model** | scikit-learn RandomForestClassifier | Credit-risk classification |
-| **Model Tracking** | MLflow | Experiment + registry |
-| **Storage** | PostgreSQL | Predictions, labels, metrics, decisions, lineage |
-| **Drift Detection** | Evidently AI | Statistical monitoring |
-| **Data Validation** | `src/features/schema.py` (runtime), Pandera (tests/CI) | Schema enforcement |
-| **Testing** | pytest | Unit + integration tests |
-| **Orchestration** | Airflow | DAG workflows |
-| **Containerization** | Docker | Environment consistency |
-| **CI/CD** | GitHub Actions | Automated testing |
-
-## Scalability Considerations
-
-### Current Architecture (Single Server)
-- ✅ Suitable for < 10k predictions/day
-- ✅ Development and testing
-- ✅ Monitoring <24 hours history
-
-### Future Scaling (Recommended)
-- 🗃️ Move the MLflow backend store from SQLite to PostgreSQL (SQLite is the concurrency ceiling)
-- 🔄 Kafka for prediction streaming
-- ☁️ Cloud storage (S3) for artifacts
-- 📈 Kubernetes for orchestration — a starting point exists under [`kindsetup/`](../kindsetup/)
-- 🗄️ Feature store integration
+Everything runs on one machine with Docker Compose (8 services, see
+[TECHSTACK.md](TECHSTACK.md)). For more load, the first steps would be a PostgreSQL backend for
+MLflow (SQLite is the concurrency limit), object storage for artifacts and a message queue for
+prediction logging.

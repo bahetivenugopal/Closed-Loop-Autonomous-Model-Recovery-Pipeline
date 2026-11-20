@@ -4,7 +4,6 @@ Logs dataset fingerprint, all metrics, and registers model.
 """
 
 import pandas as pd
-import numpy as np
 from sklearn.model_selection import train_test_split
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import (
@@ -20,15 +19,15 @@ import mlflow.sklearn
 from mlflow.models.signature import infer_signature
 from datetime import datetime
 import os
-import sys
 
+from src.analytics.decision_threshold import THRESHOLD_PARAM, select_decision_threshold
+from src.config import settings
 from src.utils.dataset_fingerprint import get_dataset_metadata
-from src.features.schema import FEATURE_COLUMNS, TARGET_COLUMN, extract_features, validate_features
+from src.features.schema import TARGET_COLUMN, extract_features, validate_features
+from src.storage.repositories import ModelVersionsRepository
 
-# Add utils to path
-sys.path.append("/app")
 # MLflow configuration
-MLFLOW_TRACKING_URI = os.getenv("MLFLOW_TRACKING_URI", "http://mlflow:5000")
+MLFLOW_TRACKING_URI = settings.MLFLOW_TRACKING_URI
 mlflow.set_tracking_uri(MLFLOW_TRACKING_URI)
 
 EXPERIMENT_NAME = "credit-risk-prediction"
@@ -121,11 +120,32 @@ def train_and_log(
         all_metrics = {**train_metrics, **test_metrics}
         mlflow.log_metrics(all_metrics)
 
+        # --- DECISION THRESHOLD (max F1 on the test split; the API uses it for 0/1 predictions)
+        decision_threshold = select_decision_threshold(y_test, y_proba_test)
+        mlflow.log_param(THRESHOLD_PARAM, decision_threshold)
+        y_pred_threshold = (y_proba_test >= decision_threshold).astype(int)
+        threshold_metrics = {
+            "test_f1_at_threshold": float(f1_score(y_test, y_pred_threshold, zero_division=0)),
+            "test_precision_at_threshold": float(
+                precision_score(y_test, y_pred_threshold, zero_division=0)
+            ),
+            "test_recall_at_threshold": float(
+                recall_score(y_test, y_pred_threshold, zero_division=0)
+            ),
+        }
+        mlflow.log_metrics(threshold_metrics)
+
         # --- PRINT KEY METRICS ---
         print("\n📊 Model Performance:")
         print(f"  Test ROC AUC:     {test_metrics['test_roc_auc']:.4f}")
-        print(f"  Test F1:          {test_metrics['test_f1']:.4f}")
+        print(f"  Test F1 (0.5):    {test_metrics['test_f1']:.4f}")
         print(f"  Test Brier Score: {test_metrics['test_brier_score']:.4f}")
+        print(
+            f"  Decision threshold: {decision_threshold:.2f} "
+            f"(test F1 {threshold_metrics['test_f1_at_threshold']:.4f}, "
+            f"precision {threshold_metrics['test_precision_at_threshold']:.4f}, "
+            f"recall {threshold_metrics['test_recall_at_threshold']:.4f})"
+        )
 
         # --- LOG FEATURE IMPORTANCE ---
         feature_importance = pd.DataFrame(
@@ -164,10 +184,10 @@ def train_and_log(
 
 def promote_to_production(model_name: str, run_id: str):
     """
-    Promote the latest model version to Production stage.
+    Promote the model version of this run to Production stage.
 
-    This is a manual step in Phase 2.
-    In Phase 4, this will be automated with evaluation gates.
+    Used only for the initial model. Later models are promoted by the retraining
+    DAG, and only after they pass the evaluation gate.
     """
     client = mlflow.tracking.MlflowClient()
 
@@ -191,6 +211,46 @@ def promote_to_production(model_name: str, run_id: str):
     print(f"\n✅ Model version {version} promoted to Production")
     print("   Previous Production models archived")
 
+    record_production_model(model_name, version, run_id)
+
+
+def record_production_model(model_name: str, version, run_id: str, promoted_at: str = None):
+    """
+    Record a Production version in the operational model_versions table.
+
+    Non-critical: the MLflow registry stays the source of truth, so a database
+    failure only prints a warning.
+    """
+    try:
+        run = mlflow.tracking.MlflowClient().get_run(run_id)
+        # num_samples = rows the recorded metrics were measured on (the test split), matching
+        # what ModelPromoter records for shadow models (their replay-evaluation sample count)
+        test_size = run.data.params.get("test_size")
+
+        model_repo = ModelVersionsRepository()
+        # Only one Production row is allowed per model (one_production_model index)
+        model_repo.archive_production_version(model_name)
+        model_repo.insert_or_update(
+            model_name=model_name,
+            version=int(version),
+            stage="Production",
+            training_context={
+                "trained_at": datetime.fromtimestamp(run.info.start_time / 1000).isoformat(),
+                "promoted_at": promoted_at or datetime.now().isoformat(),
+                "trigger_reason": "initial_training",
+                "training_run_id": run_id,
+            },
+            metrics={
+                "f1_score": run.data.metrics.get("test_f1"),
+                "brier_score": run.data.metrics.get("test_brier_score"),
+                "roc_auc": run.data.metrics.get("test_roc_auc"),
+                "num_samples": int(test_size) if test_size else None,
+            },
+        )
+        print(f"   Recorded v{version} in model_versions table")
+    except Exception as e:
+        print(f"⚠️  Could not record model version in database (non-critical): {e}")
+
 
 def main():
     """Main training pipeline."""
@@ -200,12 +260,9 @@ def main():
     print("=" * 60)
 
     # --- LOAD DATA ---
-    data_path = os.getenv(
-        "DATA_PATH",
-        "/app/data/cs-training.csv"
-        if os.path.exists("/app/data/cs-training.csv")
-        else "data/cs-training.csv",
-    )
+    data_path = settings.DATA_PATH
+    if not os.path.exists(data_path) and os.path.exists("data/cs-training.csv"):
+        data_path = "data/cs-training.csv"  # running on the host from the project root
     print(f"\n📁 Loading data from: {data_path}")
 
     df = pd.read_csv(data_path)

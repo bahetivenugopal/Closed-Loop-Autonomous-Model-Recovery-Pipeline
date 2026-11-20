@@ -21,8 +21,9 @@ def compute_dataframe_hash(df: pd.DataFrame) -> str:
     # Sort columns to ensure consistency
     df_sorted = df.sort_index(axis=1)
 
-    # Convert to CSV string (deterministic representation)
-    csv_string = df_sorted.to_csv(index=False)
+    # Convert to CSV string (deterministic representation; fixed "\n" so the hash
+    # is the same on Windows, where to_csv() would otherwise use "\r\n")
+    csv_string = df_sorted.to_csv(index=False, lineterminator="\n")
 
     # Compute hash
     hash_object = hashlib.sha256(csv_string.encode("utf-8"))
@@ -50,7 +51,7 @@ def get_dataset_metadata(df: pd.DataFrame) -> dict:
 
 
 if __name__ == "__main__":
-    # Test
+    # Print the fingerprint of the training dataset (run from the project root)
     df = pd.read_csv("data/cs-training.csv")
     metadata = get_dataset_metadata(df)
     print("Dataset Fingerprint:")

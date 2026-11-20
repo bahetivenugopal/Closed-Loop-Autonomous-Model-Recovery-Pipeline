@@ -1,319 +1,134 @@
-# Database Documentation
+# Database
 
-**PostgreSQL schema and core operations for the Self-Healing MLOps system**
-
-Source of truth: [`scripts/db/schema.sql`](../scripts/db/schema.sql). That file is mounted into the
-container at `/docker-entrypoint-initdb.d/01_schema.sql` and runs **automatically the first time the
-database volume is created**. The API also re-applies it on startup (every statement is
-`CREATE ... IF NOT EXISTS`, so it is safe to run repeatedly).
-
----
-
-## Overview
+PostgreSQL 13 holds everything the loop records. Source of truth:
+[`scripts/db/schema.sql`](../scripts/db/schema.sql). Postgres runs it automatically when the
+database volume is first created, and the API re-applies it on every start, so every statement is
+idempotent (`CREATE ... IF NOT EXISTS`, `CREATE OR REPLACE VIEW`).
 
 | | |
 |---|---|
-| **Engine** | PostgreSQL 13 |
-| **Compose service** | `postgres-mlops` |
-| **Container name** | `mlops-postgres` |
-| **Database** | `mlops` |
-| **Port** | `5432` inside the Docker network · `5433` on the host |
+| Compose service / container | `postgres-mlops` / `mlops-postgres` |
+| Database | `mlops` (`MLOPS_DB_NAME`) |
+| Port | `5432` inside the Docker network, `5433` on the host |
+| Credentials | `POSTGRES_USER` / `POSTGRES_PASSWORD` from `.env` (applied only when the volume is created) |
 
-Credentials come from `.env` (`POSTGRES_USER` / `POSTGRES_PASSWORD`). They are used **to create** the
-database on first boot — changing them later has no effect until the volume is removed.
-
-⚠️ Default development credentials are not suitable for production.
-
-### Connection strings
+A second instance (`postgres`, container `airflow-postgres`) holds Airflow's own metadata.
 
 ```text
-# From another container on the mlops-network
-postgresql://<POSTGRES_USER>:<POSTGRES_PASSWORD>@postgres-mlops:5432/mlops
-
-# From your host machine (psql, PgAdmin, a notebook)
-postgresql://<POSTGRES_USER>:<POSTGRES_PASSWORD>@localhost:5433/mlops
+From a container:  postgresql://<POSTGRES_USER>:<POSTGRES_PASSWORD>@postgres-mlops:5432/mlops
+From the host:     postgresql://<POSTGRES_USER>:<POSTGRES_PASSWORD>@localhost:5433/mlops
 ```
 
-> Note the container name differs from the service name. Use `docker exec mlops-postgres ...`, but
-> `docker compose restart postgres-mlops`.
-
----
-
-## Schema
-
-Five tables and four views. There is a second PostgreSQL instance (`postgres` / container
-`airflow-postgres`) that holds Airflow's own metadata — it is unrelated to the tables below.
+## Tables
 
 ### `predictions`
 
-Durable record of every inference request. The full feature vector is stored as `JSONB` so that
-evaluation can **replay** historical requests against a new model.
+Every request the API served, with the full feature vector, so any model can be replayed on it.
 
-```sql
-CREATE TABLE IF NOT EXISTS predictions (
-    prediction_id    TEXT PRIMARY KEY,
-    timestamp        TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    model_version    TEXT NOT NULL,
-    prediction       INT NOT NULL CHECK (prediction IN (0, 1)),
-    probability      FLOAT NOT NULL CHECK (probability >= 0.0 AND probability <= 1.0),
-    application_date TIMESTAMP WITH TIME ZONE,
-    features         JSONB NOT NULL,
-    request_id       TEXT,
-    created_at       TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-);
-```
-
-Indexes: `timestamp DESC`, `model_version`, `application_date DESC`, `request_id`.
-
-`application_date` is the *business* timestamp used for temporal train/eval splits, separate from
-`timestamp` (when the request was served).
-
----
+| Column | Type | Notes |
+|---|---|---|
+| `prediction_id` | TEXT PK | `pred_<YYYYmmdd>_<HHMMSS>_<µs>`, returned to the caller |
+| `timestamp` | TIMESTAMPTZ | When it was served |
+| `model_version` | TEXT | Version that answered (monitoring analyses one version at a time) |
+| `prediction` | INT (0/1) | At that model's decision threshold |
+| `probability` | FLOAT (0–1) | Probability of default |
+| `application_date` | TIMESTAMPTZ | Business date; drives the DAG's temporal train/eval split (= request time here) |
+| `features` | JSONB | The 10 input features |
+| `request_id` | TEXT | `X-Request-ID` of the call |
 
 ### `labels`
 
-Delayed ground truth, keyed one-to-one against a prediction. `ON DELETE CASCADE` means removing a
-prediction removes its label.
-
-```sql
-CREATE TABLE IF NOT EXISTS labels (
-    prediction_id   TEXT PRIMARY KEY REFERENCES predictions(prediction_id) ON DELETE CASCADE,
-    true_label      INT NOT NULL CHECK (true_label IN (0, 1)),
-    label_timestamp TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    label_source    TEXT DEFAULT 'manual',
-    days_delayed    INT,
-    updated_at      TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-);
-```
-
-Indexes: `label_timestamp DESC`, `true_label`.
-
----
+Ground truth, one row per prediction (`prediction_id` PK, FK with `ON DELETE CASCADE`):
+`true_label` (0/1), `label_timestamp`, `label_source` (`manual`, `simulation`, ...),
+`days_delayed`. Upserts are idempotent.
 
 ### `monitoring_metrics`
 
-One row per monitoring run (default: every 5 minutes). Proxy metrics and drift results are
-flattened into columns for fast time-series queries.
-
-```sql
-CREATE TABLE IF NOT EXISTS monitoring_metrics (
-    id                     UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    timestamp              TIMESTAMP NOT NULL,
-    lookback_hours         INT NOT NULL,
-    num_predictions        INT NOT NULL,
-    positive_rate          FLOAT,
-    probability_mean       FLOAT,
-    probability_std        FLOAT,
-    entropy                FLOAT,
-    dataset_drift_detected BOOLEAN DEFAULT FALSE,
-    feature_drift_ratio    FLOAT DEFAULT 0.0,
-    num_drifted_features   INT DEFAULT 0,
-    drift_summary_ref      TEXT,
-    created_at             TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT monitoring_metrics_timestamp_unique UNIQUE (timestamp)
-);
-```
-
-`drift_summary_ref` is a **path pointer**, not the report itself — the full Evidently output lives on
-disk under `monitoring/reports/drift_reports/`.
-
----
+One row per monitoring run that had enough data: `timestamp`, `lookback_hours`,
+`num_predictions`, proxy metrics (`positive_rate`, `probability_mean`, `probability_std`,
+`entropy`), drift results (`dataset_drift_detected`, `feature_drift_ratio`,
+`num_drifted_features`), `drift_summary_ref` (path of the JSON summary) and
+**`retraining_triggered`** (BOOLEAN): whether this run started the retraining DAG. The trigger's
+debounce looks for the last `true` here.
 
 ### `retraining_decisions`
 
-Audit trail of every retraining decision, including the ones that chose *not* to act.
+Every decision, including the ones that did nothing.
 
-```sql
-CREATE TABLE IF NOT EXISTS retraining_decisions (
-    id                       UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    timestamp                TIMESTAMP NOT NULL,
-    trigger_reason           TEXT NOT NULL CHECK (trigger_reason IN ('scheduled', 'manual', 'drift_alert')),
-    feature_drift_ratio      FLOAT,
-    num_drifted_features     INT,
-    dataset_drift_detected   BOOLEAN,
-    drifted_features         TEXT[],
-    labeled_samples          INT,
-    coverage_pct             FLOAT,
-    action                   TEXT NOT NULL CHECK (action IN ('train', 'skip', 'promote', 'reject')),
-    failed_gate              TEXT,
-    reason                   TEXT,
-    shadow_model_version     INT,
-    production_model_version INT,
-    f1_improvement_pct       FLOAT,
-    brier_change             FLOAT,
-    drift_summary_ref        TEXT,
-    evaluation_report_ref    TEXT,
-    created_at               TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT retraining_decisions_timestamp_unique UNIQUE (timestamp)
-);
-```
-
-A row with `action = 'reject'` is a **successful** outcome — the gate did its job. See
-[evaluation_gates.md](evaluation_gates.md).
-
----
+| Column | Notes |
+|---|---|
+| `id` | UUID PK |
+| `timestamp` | Unique |
+| `trigger_reason` | `scheduled`, `manual` or `drift_alert` |
+| `action` | `train`, `skip` (both from the data check or an aborted training), `promote`, `reject` (from the gate) |
+| `failed_gate`, `reason` | Why (see [evaluation_gates.md](evaluation_gates.md)) |
+| `shadow_model_version`, `production_model_version` | The candidate and the model it was compared with |
+| `auc_improvement_pct` | Gate 5, the promotion metric |
+| `brier_change`, `f1_improvement_pct` | Gate 6; F1 is informational |
+| `labeled_samples`, `coverage_pct` | Label data at decision time |
+| `feature_drift_ratio`, `num_drifted_features`, `dataset_drift_detected`, `drifted_features` | Drift context |
+| `drift_summary_ref` | Drift summary that triggered the run (drift alerts) |
 
 ### `model_versions`
 
-Model lineage and governance, mirroring the MLflow registry so lifecycle history is queryable in
-SQL.
-
-```sql
-CREATE TABLE IF NOT EXISTS model_versions (
-    model_name                     TEXT NOT NULL,
-    version                        INT NOT NULL,
-    stage                          TEXT NOT NULL CHECK (stage IN ('Staging', 'Production', 'Archived', 'None')),
-    trained_at                     TIMESTAMP,
-    promoted_at                    TIMESTAMP,
-    archived_at                    TIMESTAMP,
-    trigger_reason                 TEXT,
-    training_run_id                TEXT,
-    f1_score                       FLOAT,
-    brier_score                    FLOAT,
-    num_samples                    INT,
-    feature_drift_ratio_at_training FLOAT,
-    decision_id                    UUID REFERENCES retraining_decisions(id),
-    created_at                     TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at                     TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY (model_name, version)
-);
-
--- Governance invariant: at most one Production model per model_name
-CREATE UNIQUE INDEX IF NOT EXISTS one_production_model
-ON model_versions(model_name)
-WHERE stage = 'Production';
-```
-
-That partial unique index is the important part: the database itself refuses to let two versions of
-the same model sit in `Production` simultaneously.
-
----
+Model lineage mirrored from the MLflow registry: `model_name` + `version` (PK), `stage`,
+`trained_at`, `promoted_at`, `archived_at`, `trigger_reason`, `training_run_id`, `f1_score`,
+`brier_score`, **`roc_auc`**, `num_samples` (rows behind the metrics), `decision_id` (FK to the
+`retraining_decisions` row that promoted or rejected it). A partial unique index
+(`one_production_model`) makes the database refuse two Production rows for one model.
 
 ## Views
 
-| View | What it gives you |
+| View | Gives |
 |---|---|
-| `v_labeled_predictions` | `predictions` INNER JOIN `labels` — the evaluation dataset |
-| `v_recent_monitoring` | Last 100 monitoring runs, newest first |
-| `v_decision_history` | All retraining decisions, newest first |
-| `v_model_timeline` | Model versions joined to the decision that produced them |
+| `v_labeled_predictions` | `predictions` ⨝ `labels`: the training/evaluation data |
+| `v_recent_monitoring` | Last 100 monitoring runs |
+| `v_decision_history` | All decisions, newest first |
+| `v_model_timeline` | Model versions with their `roc_auc` and the decision that produced them (`action`, `drift_at_training`) |
 
----
+## Queries
 
-## Common queries
+Run them in pgAdmin (http://localhost:5050, server `postgres-mlops`, port `5432`) or with psql in
+the container (Git Bash):
 
-### Prediction volume (last 24h)
-
-```sql
-SELECT COUNT(*)
-FROM predictions
-WHERE timestamp > NOW() - INTERVAL '24 hours';
+```bash
+docker exec mlops-postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT action, count(*) FROM retraining_decisions GROUP BY action"'
 ```
 
-### Label coverage
-
 ```sql
-SELECT
-  COUNT(l.prediction_id)::float / NULLIF(COUNT(p.prediction_id), 0) AS coverage
-FROM predictions p
-LEFT JOIN labels l USING (prediction_id);
-```
+-- Decisions, newest first
+SELECT timestamp, trigger_reason, action, failed_gate, shadow_model_version, production_model_version
+FROM v_decision_history LIMIT 10;
 
-### Accuracy by model version (labelled rows only)
+-- Model lineage
+SELECT version, stage, action, roc_auc, trained_at, promoted_at FROM v_model_timeline;
 
-```sql
-SELECT
-  model_version,
-  AVG((prediction = true_label)::int)::float AS accuracy,
-  COUNT(*) AS n
-FROM v_labeled_predictions
-GROUP BY model_version
-ORDER BY model_version;
-```
+-- Monitoring runs that triggered retraining
+SELECT timestamp, num_predictions, feature_drift_ratio, num_drifted_features
+FROM monitoring_metrics WHERE retraining_triggered ORDER BY timestamp DESC LIMIT 10;
 
-### Recent drift signal
-
-```sql
+-- Recent drift signal
 SELECT timestamp, num_predictions, feature_drift_ratio, dataset_drift_detected
-FROM monitoring_metrics
-ORDER BY timestamp DESC
-LIMIT 10;
+FROM monitoring_metrics ORDER BY timestamp DESC LIMIT 10;
+
+-- Label coverage
+SELECT COUNT(l.prediction_id)::float / NULLIF(COUNT(p.prediction_id), 0) AS coverage
+FROM predictions p LEFT JOIN labels l USING (prediction_id);
+
+-- Share flagged and actual default rate per serving model (labelled rows)
+SELECT model_version, AVG(prediction)::numeric(5,3) AS flagged, AVG(true_label)::numeric(5,3) AS defaulted, COUNT(*) AS n
+FROM v_labeled_predictions GROUP BY model_version ORDER BY model_version;
+
+-- One feature out of the JSONB column
+SELECT prediction_id, (features->>'MonthlyIncome')::float AS monthly_income
+FROM predictions ORDER BY timestamp DESC LIMIT 5;
 ```
 
-### Why was the last shadow model rejected?
-
-```sql
-SELECT timestamp, action, failed_gate, reason, f1_improvement_pct, brier_change
-FROM retraining_decisions
-WHERE action IN ('promote', 'reject')
-ORDER BY timestamp DESC
-LIMIT 5;
-```
-
-### Read a single feature out of the JSONB column
-
-```sql
-SELECT prediction_id,
-       (features->>'MonthlyIncome')::float AS monthly_income,
-       (features->>'age')::int             AS age
-FROM predictions
-ORDER BY timestamp DESC
-LIMIT 20;
-```
-
----
-
-## Maintenance
-
-```sql
-VACUUM ANALYZE predictions;
-VACUUM ANALYZE labels;
-VACUUM ANALYZE monitoring_metrics;
-```
-
-`predictions` grows fastest — it is append-only by design and holds a JSONB blob per row.
-
----
-
-## Backup & recovery
+## Backup
 
 ```bash
-# Full backup
-docker exec mlops-postgres pg_dump -U <POSTGRES_USER> mlops > mlops_backup.sql
-
-# Restore
-cat mlops_backup.sql | docker exec -i mlops-postgres psql -U <POSTGRES_USER> -d mlops
+docker exec mlops-postgres sh -c 'pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB"' > mlops_backup.sql
 ```
 
-### Inspecting interactively
-
-```bash
-docker exec -it mlops-postgres psql -U <POSTGRES_USER> -d mlops
-
-# then, at the psql prompt:
-\dt                      -- list tables
-\d+ predictions          -- describe a table
-\dv                      -- list views
-```
-
-Or use PgAdmin at `http://localhost:5050`, connecting to host `postgres-mlops`, port `5432`.
-
----
-
-## Performance notes
-
-* Indexed on `timestamp`, `model_version`, `application_date`, `request_id` and the drift columns.
-* `JSONB` is used only for the feature vector, where schema flexibility genuinely pays off.
-* `gen_random_uuid()` is built into PostgreSQL 13 — no `pgcrypto` extension needed.
-
----
-
-## Security notes
-
-* Change the default credentials before any shared deployment.
-* Use read-only roles for analytics access.
-* Enable SSL and external connection pooling outside development.
-
----
-
-**Last verified against `scripts/db/schema.sql`:** September 2026
+`predictions` grows fastest (one JSONB row per request). `docker compose down -v` deletes the
+volume and with it all of the above.

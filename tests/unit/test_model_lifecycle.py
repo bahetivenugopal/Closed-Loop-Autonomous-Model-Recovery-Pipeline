@@ -1,5 +1,5 @@
 """
-Unit & Integration test suite for Phase 5: Model Lifecycle Hardening.
+Unit test suite for model lifecycle hardening.
 
 Proves:
 1. Same feature schema across training, inference, and monitoring.
@@ -23,11 +23,10 @@ from src.features.schema import (
 )
 from src.train_model_mlflow import prepare_data
 from src.retraining.shadow_trainer import ShadowModelTrainer
-from src.retraining.model_promoter import ModelPromoter
 
 
 @pytest.mark.unit
-class TestPhase5ModelLifecycle:
+class TestModelLifecycle:
     """Test suite for Model Lifecycle Hardening."""
 
     def test_canonical_feature_schema_definition(self):

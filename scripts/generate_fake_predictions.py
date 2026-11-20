@@ -1,12 +1,12 @@
 """
 Generate realistic fake predictions via API with controlled drift.
 
-What this does (correctly):
-1. Loads temporal dataset
+What it does:
+1. Loads the Kaggle dataset (data/cs-training.csv, mounted at /app/data in the containers)
 2. Injects escalating, bounded drift into features (3 phases of increasing severity)
 3. Sends requests ONLY via prediction API
 4. Logs predictions exactly like production traffic with precise timestamps
-5. Stores delayed labels (partial coverage)
+5. Stores delayed labels (partial coverage), each paired with the row that produced it
 6. Produces clean, JSON-safe data for drift detection
 
 DRIFT PHASES:
@@ -15,17 +15,20 @@ DRIFT PHASES:
 - Phase 2: Delinquency behavior (late payments ↑, credit lines ↓)
 - Phase 3: SEVERE economic downturn (extreme values on all metrics)
 
-Usage:
-    docker-compose exec api python scripts/generate_fake_predictions.py \
-        --num-samples 3000 \
-        --coverage 50 \
-        --drift-phase 2
+Usage (from the project root; run inside the API container):
+    docker compose exec api python scripts/generate_fake_predictions.py \
+        --num-samples 400 --coverage 50 --drift-phase 0
 
-    # For severe drift simulation:
-    docker-compose exec api python scripts/generate_fake_predictions.py \
-        --num-samples 3000 \
-        --coverage 50 \
-        --drift-phase 3
+    # Severe drift simulation:
+    docker compose exec api python scripts/generate_fake_predictions.py \
+        --num-samples 800 --coverage 50 --drift-phase 3
+
+    # Each run samples different borrowers; --seed N (printed in the log) repeats a batch.
+    # --delay 0 sends as fast as the API answers (default 0.03 s between requests).
+
+From Python (e.g. the scenario script):
+    from generate_fake_predictions import generate
+    summary = generate(num_samples=400, coverage=50, drift_phase=0, seed=42)
 """
 
 import sys
@@ -85,18 +88,26 @@ def safe_int(val, min_val=None, max_val=None, default=0):
 
 
 # ------------------------------------------------------------------
-# Load temporal dataset
+# Load the dataset
 # ------------------------------------------------------------------
 
 
-def load_temporal_data():
-    path = "/app/data/processed/cs-training-temporal.csv"
+def load_dataset(path: str = None) -> pd.DataFrame:
+    """Load the Kaggle training CSV (tracked in data/) the API traffic is sampled from."""
+    from src.config import settings
 
+    path = path or settings.DATA_PATH
     if not os.path.exists(path):
-        raise FileNotFoundError(f"Temporal dataset not found: {path}\n" "Run bootstrap step first.")
+        raise FileNotFoundError(f"Dataset not found: {path}")
 
     df = pd.read_csv(path)
-    logger.info(f"Loaded {len(df)} rows from temporal dataset")
+    # The Kaggle file's first column is an unnamed row index
+    df = df.drop(columns=[c for c in df.columns if c.startswith("Unnamed")])
+    logger.info(f"Loaded {len(df)} rows from {path}")
+
+    # Impute exactly like training and the reference baseline do (median fill).
+    # Sending 0 for the ~20% of rows with missing MonthlyIncome would itself look like drift.
+    df = df.fillna(df.median(numeric_only=True))
     return df
 
 
@@ -225,23 +236,26 @@ def apply_drift(
 
 
 def to_payload(row: pd.Series) -> dict:
+    # Enforce only the bounds the API schema requires (age 18-120, non-negative values).
+    # Tighter caps here would truncate the real distribution and show up as drift even
+    # for phase 0; the drift phases in apply_drift() apply their own deliberate bounds.
     return {
         "RevolvingUtilizationOfUnsecuredLines": safe_float(
-            row["RevolvingUtilizationOfUnsecuredLines"], 0.0, 1.0
+            row["RevolvingUtilizationOfUnsecuredLines"], 0.0
         ),
-        "age": safe_int(row["age"], 18, 100),
+        "age": safe_int(row["age"], 18, 120),
         "NumberOfTime30_59DaysPastDueNotWorse": safe_int(
-            row["NumberOfTime30_59DaysPastDueNotWorse"], 0, 10
+            row["NumberOfTime30_59DaysPastDueNotWorse"], 0
         ),
-        "DebtRatio": safe_float(row["DebtRatio"], 0.0, 5.0),
-        "MonthlyIncome": safe_float(row["MonthlyIncome"], 0.0, 1_000_000),
-        "NumberOfOpenCreditLinesAndLoans": safe_int(row["NumberOfOpenCreditLinesAndLoans"], 0, 50),
-        "NumberOfTimes90DaysLate": safe_int(row["NumberOfTimes90DaysLate"], 0, 10),
-        "NumberRealEstateLoansOrLines": safe_int(row["NumberRealEstateLoansOrLines"], 0, 10),
+        "DebtRatio": safe_float(row["DebtRatio"], 0.0),
+        "MonthlyIncome": safe_float(row["MonthlyIncome"], 0.0),
+        "NumberOfOpenCreditLinesAndLoans": safe_int(row["NumberOfOpenCreditLinesAndLoans"], 0),
+        "NumberOfTimes90DaysLate": safe_int(row["NumberOfTimes90DaysLate"], 0),
+        "NumberRealEstateLoansOrLines": safe_int(row["NumberRealEstateLoansOrLines"], 0),
         "NumberOfTime60_89DaysPastDueNotWorse": safe_int(
-            row["NumberOfTime60_89DaysPastDueNotWorse"], 0, 10
+            row["NumberOfTime60_89DaysPastDueNotWorse"], 0
         ),
-        "NumberOfDependents": safe_int(row["NumberOfDependents"], 0, 10),
+        "NumberOfDependents": safe_int(row["NumberOfDependents"], 0),
     }
 
 
@@ -282,6 +296,7 @@ def store_labels(prediction_records, coverage_pct):
             label_source="simulation",
             prediction_timestamp=ts,
         )
+    return k
 
 
 # ------------------------------------------------------------------
@@ -289,14 +304,39 @@ def store_labels(prediction_records, coverage_pct):
 # ------------------------------------------------------------------
 
 
-def generate(num_samples, coverage, drift_phase, api_url, delay):
-    df = load_temporal_data()
+def generate(
+    num_samples: int,
+    coverage: float,
+    drift_phase: int,
+    api_url: str = "http://localhost:8000/predict",
+    delay: float = 0.03,
+    seed: int = None,
+) -> dict:
+    """
+    Send `num_samples` rows to the API (with drift phase 0-3) and label `coverage`% of them.
 
-    df = df.sample(n=min(num_samples, len(df)), random_state=42)
+    Returns:
+        Summary: num_sent, num_failed, num_labels, seed, positive_rate (share of sent rows
+        the model flagged as defaults) and model_versions (versions that served them)
+    """
+    if seed is None:
+        seed = random.SystemRandom().randrange(2**32)
+    # One seed drives row sampling, drift noise and label selection, so a logged seed
+    # reproduces a batch exactly. A fixed default would re-send the same borrowers every run.
+    random.seed(seed)
+    np.random.seed(seed)
+    logger.info(f"Using seed={seed} (re-run with --seed {seed} to reproduce this batch)")
+
+    df = load_dataset()
+
+    df = df.sample(n=min(num_samples, len(df)), random_state=seed)
     logger.info(f"Generating {len(df)} predictions with drift_phase={drift_phase}")
     logger.info(f"Expected drift pattern: Phase {drift_phase} (escalating financial stress)")
 
     prediction_records = []
+    num_failed = 0
+    flagged = 0
+    model_versions: set = set()
 
     for i, (_, row) in enumerate(df.iterrows(), start=1):
         # Pass sample index for progressive drift
@@ -306,11 +346,13 @@ def generate(num_samples, coverage, drift_phase, api_url, delay):
         ok, result = call_api(payload, api_url)
 
         if ok:
-            # Store: (prediction_id, label, timestamp from result)
-            pred_timestamp = result.get("prediction_timestamp", datetime.now().isoformat())
+            # Store: (prediction_id, label of this row, the API's prediction timestamp)
+            pred_timestamp = result.get("timestamp") or datetime.now().isoformat()
             prediction_records.append(
                 (result["prediction_id"], row["SeriousDlqin2yrs"], pred_timestamp)
             )
+            flagged += int(result.get("prediction", 0) == 1)
+            model_versions.add(str(result.get("model_version")))
 
             if i % 100 == 0:
                 logger.info(
@@ -320,18 +362,31 @@ def generate(num_samples, coverage, drift_phase, api_url, delay):
                     f"Late90: {drifted['NumberOfTimes90DaysLate']:.0f}"
                 )
         else:
+            num_failed += 1
             logger.error(f"Prediction {i} failed: {result}")
 
-        time.sleep(delay)
+        if delay:
+            time.sleep(delay)
 
     logger.info(f"✅ Generated {len(prediction_records)} predictions with timestamps")
 
+    num_labels = 0
     if prediction_records:
-        store_labels(prediction_records, coverage)
+        num_labels = store_labels(prediction_records, coverage)
         logger.info(
             f"📊 Data drift injected at Phase {drift_phase}. "
             f"Check drift_detection results in monitoring/ directory"
         )
+
+    num_sent = len(prediction_records)
+    return {
+        "num_sent": num_sent,
+        "num_failed": num_failed,
+        "num_labels": num_labels,
+        "seed": seed,
+        "positive_rate": (flagged / num_sent) if num_sent else 0.0,
+        "model_versions": sorted(model_versions),
+    }
 
 
 # ------------------------------------------------------------------
@@ -352,6 +407,12 @@ def main():
     )
     parser.add_argument("--api-url", type=str, default="http://localhost:8000/predict")
     parser.add_argument("--delay", type=float, default=0.03)
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Seed for row sampling, drift noise and label selection (default: random, logged)",
+    )
 
     args = parser.parse_args()
 
@@ -361,6 +422,7 @@ def main():
         drift_phase=args.drift_phase,
         api_url=args.api_url,
         delay=args.delay,
+        seed=args.seed,
     )
 
 

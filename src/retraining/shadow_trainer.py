@@ -1,27 +1,32 @@
 """
-Shadow model trainer with TEMPORAL WINDOWS.
+Shadow model trainer with temporal windows.
 
-CRITICAL CHANGE: No random splits.
-Use time-based train/eval windows.
+Labelled traffic is split by time, never at random: the older rows train the candidate
+model, the newest rows evaluate it. The run logs the model (registered in stage Staging),
+its decision threshold and the evaluation rows, which become its drift baseline if the
+model is promoted.
 """
 
 import pandas as pd
-import numpy as np
 from sklearn.ensemble import RandomForestClassifier
 import mlflow
 import mlflow.sklearn
 from mlflow.models.signature import infer_signature
 from datetime import datetime
-from typing import Dict, Tuple, Optional, Any, List
+from typing import Dict, Tuple, Optional, Any
 import logging
-import sys
+from src.analytics.decision_threshold import THRESHOLD_PARAM, select_decision_threshold
+from src.config import settings
 from src.utils.temporal_utils import TemporalWindows
 from src.utils.dataset_fingerprint import get_dataset_metadata
 
-sys.path.append("/app")
-
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+# MLflow artifact holding the rows a promoted model's drift baseline is built from
+REFERENCE_ARTIFACT_DIR = "reference"
+REFERENCE_ARTIFACT_FILE = "reference_data.csv"
+REFERENCE_ARTIFACT_PATH = f"{REFERENCE_ARTIFACT_DIR}/{REFERENCE_ARTIFACT_FILE}"
 
 
 class ShadowModelTrainer:
@@ -33,11 +38,9 @@ class ShadowModelTrainer:
 
     from src.features.schema import FEATURE_COLUMNS
 
-    def __init__(
-        self, model_name: str = "credit-risk-model", mlflow_tracking_uri: str = "http://mlflow:5000"
-    ):
+    def __init__(self, model_name: str = "credit-risk-model", mlflow_tracking_uri: str = None):
         self.model_name = model_name
-        mlflow.set_tracking_uri(mlflow_tracking_uri)
+        mlflow.set_tracking_uri(mlflow_tracking_uri or settings.MLFLOW_TRACKING_URI)
 
     def prepare_training_data_temporal(
         self,
@@ -145,6 +148,17 @@ class ShadowModelTrainer:
 
         return X_train, X_eval, y_train, y_eval, validation_status
 
+    def _log_reference_rows(self, rows: pd.DataFrame) -> None:
+        """Log feature rows (canonical column order) as the run artifact reference/."""
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, REFERENCE_ARTIFACT_FILE)
+            rows[self.FEATURE_COLUMNS].to_csv(path, index=False)
+            mlflow.log_artifact(path, artifact_path=REFERENCE_ARTIFACT_DIR)
+        logger.info(f"  Reference rows logged: {len(rows)} ({REFERENCE_ARTIFACT_PATH})")
+
     def train_shadow_model(
         self,
         X_train: pd.DataFrame,
@@ -235,20 +249,26 @@ class ShadowModelTrainer:
 
             metrics = evaluator.evaluate_predictions(y_eval, pd.Series(y_pred), pd.Series(y_prob))
 
+            # Decision threshold: max F1 on the eval split (the API and replay evaluation
+            # use it for 0/1 predictions; promotion is decided on ROC-AUC/Brier)
+            decision_threshold = select_decision_threshold(y_eval, y_prob)
+            mlflow.log_param(THRESHOLD_PARAM, decision_threshold)
+            logger.info(f"  Decision threshold (max F1 on eval split): {decision_threshold:.2f}")
+
             # Log metrics (DIAGNOSTIC ONLY - NOT used for promotion decisions)
             # Promotion decisions use ONLY replay-based evaluation metrics
 
             if "primary_metrics" in metrics:
                 for key, value in metrics["primary_metrics"].items():
-                    mlflow.log_metric(f"diagnostic_{key}", value)  # ✅ Renamed
+                    mlflow.log_metric(f"diagnostic_{key}", value)
                     logger.info(f"  [DIAGNOSTIC] {key}: {value:.4f}")
 
             if "calibration_metrics" in metrics:
                 for key, value in metrics["calibration_metrics"].items():
                     if value is not None:
-                        mlflow.log_metric(f"diagnostic_{key}", value)  # ✅ Renamed
+                        mlflow.log_metric(f"diagnostic_{key}", value)
 
-            # Log confusion matrix (CRITICAL: validates no perfect metrics from duplication)
+            # Log the confusion matrix (a perfect one hints at leakage or duplicated rows)
             if "confusion_matrix" in metrics:
                 cm = metrics["confusion_matrix"]
                 mlflow.log_metric("confusion_matrix_tn", cm.get("true_negatives", 0))
@@ -270,6 +290,13 @@ class ShadowModelTrainer:
                     logger.warning(
                         "⚠️  Perfect predictions (no FP/FN). Verify no data leakage or duplication."
                     )
+
+            # Reference baseline for monitoring, used if this model is promoted
+            # (ModelPromoter copies it to monitoring/reference/model_v{N}/). It is the
+            # evaluation window: the newest labelled traffic, which the model was validated
+            # on. The training window is not used because it is the oldest 70% of the data
+            # and, after a drift, still holds pre-drift rows, so drift would never clear.
+            self._log_reference_rows(X_eval)
 
             # Log model
             signature = infer_signature(X_train, model.predict(X_train))

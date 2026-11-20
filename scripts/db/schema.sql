@@ -1,5 +1,7 @@
 -- ============================================================
--- Phase 4: Production-Grade Hardened Storage Schema (Non-destructive)
+-- MLOps operational storage schema (non-destructive, idempotent)
+-- Applied by Postgres on a fresh volume and re-applied by the API on every startup,
+-- so every statement must be safe to re-run (IF NOT EXISTS / CREATE OR REPLACE).
 -- ============================================================
 
 -- ============================================================
@@ -63,6 +65,9 @@ CREATE TABLE IF NOT EXISTS monitoring_metrics (
     feature_drift_ratio FLOAT DEFAULT 0.0,
     num_drifted_features INT DEFAULT 0,
 
+    -- Whether this run triggered the retraining DAG (drift auto-trigger)
+    retraining_triggered BOOLEAN DEFAULT FALSE,
+
     -- References to artifacts
     drift_summary_ref TEXT,
 
@@ -111,7 +116,8 @@ CREATE TABLE IF NOT EXISTS retraining_decisions (
     production_model_version INT,
 
     -- Metrics (if promotion decision)
-    f1_improvement_pct FLOAT,
+    f1_improvement_pct FLOAT,       -- informational only
+    auc_improvement_pct FLOAT,      -- promotion metric (gate 5)
     brier_change FLOAT,
 
     -- References to artifacts
@@ -150,6 +156,7 @@ CREATE TABLE IF NOT EXISTS model_versions (
     -- Performance snapshot
     f1_score FLOAT,
     brier_score FLOAT,
+    roc_auc FLOAT,
     num_samples INT,
 
     -- Drift context at training time
@@ -228,6 +235,7 @@ SELECT
     m.trained_at,
     m.promoted_at,
     m.f1_score,
+    m.roc_auc,
     d.feature_drift_ratio AS drift_at_training,
     d.action
 FROM model_versions m

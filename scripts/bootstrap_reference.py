@@ -1,27 +1,31 @@
 """
-Bootstrap frozen reference data for monitoring.
+Base reference baseline for drift monitoring.
 
-THIS SCRIPT RUNS ONCE to establish the baseline.
-Reference data represents a period when the model was known to perform well.
+The base reference is the initial model's drift baseline: the last 20% of the rows of the
+training dataset (median-imputed like training). It is saved as
+monitoring/reference/reference_data.csv, with an integrity hash in reference_metadata.json;
+both files are tracked in git and not edited by hand. Promoted models get their own baseline in
+monitoring/reference/model_v<N>/, written in the same format by ModelPromoter.
 
-Sources (choose one):
-1. Test set from training (what we'll use)
-2. Early production data from first N days
-3. Hand-selected "golden" production window
-
-Once created, reference data is IMMUTABLE.
+Usage (inside the API container):
+    python scripts/bootstrap_reference.py          # recreate the base reference
+    python scripts/bootstrap_reference.py verify   # check the integrity hash
 """
 
 import pandas as pd
 import json
+import logging
 from datetime import datetime
 from pathlib import Path
 import hashlib
 
+logger = logging.getLogger(__name__)
+
 
 def compute_reference_hash(df: pd.DataFrame) -> str:
     """Compute hash to detect if reference is accidentally modified."""
-    csv_string = df.to_csv(index=False)
+    # Fixed "\n": to_csv() defaults to os.linesep, so Windows would hash "\r\n" and never match
+    csv_string = df.to_csv(index=False, lineterminator="\n")
     return hashlib.sha256(csv_string.encode()).hexdigest()
 
 
@@ -30,14 +34,10 @@ def bootstrap_from_training_data(
     output_dir: str = "/app/monitoring/reference",
 ):
     """
-    Create frozen reference from training test split.
+    Create the base reference from the last 20% of the training dataset's rows.
 
-    Why this approach:
-    - Training data is clean and representative
-    - We know the model was trained on this distribution
-    - It's available before production deployment
-
-    Alternative: Use first N days of production (requires waiting).
+    The initial model was built on this distribution, and it is available before any
+    production traffic exists.
     """
     print("=" * 60)
     print("BOOTSTRAPPING REFERENCE DATA")
@@ -55,7 +55,7 @@ def bootstrap_from_training_data(
     reference_data = df_clean.iloc[split_idx:].copy()
 
     print(f"2. Created reference data: {len(reference_data)} rows")
-    print(f"   (Last 20% of training data)")
+    print("   (Last 20% of training data)")
 
     # Compute fingerprint
     reference_hash = compute_reference_hash(reference_data)
@@ -91,8 +91,7 @@ def bootstrap_from_training_data(
     print("REFERENCE BOOTSTRAPPING COMPLETE")
     print("=" * 60)
     print("\n⚠️  WARNING: Do NOT modify reference_data.csv")
-    print("   If reference needs updating, re-run this script")
-    print("   and document the change in your experiment log.")
+    print("   If it must change, re-run this script and commit both files.")
     print()
 
     return reference_data, metadata
@@ -100,8 +99,9 @@ def bootstrap_from_training_data(
 
 def verify_reference_integrity(reference_dir: str = "/app/monitoring/reference"):
     """
-    Verify reference data hasn't been corrupted or modified.
-    Run this periodically to ensure data integrity.
+    Raise if reference_data.csv no longer matches the hash in reference_metadata.json.
+
+    The monitoring job checks every baseline before using it; CI checks the base reference.
     """
     reference_file = Path(reference_dir) / "reference_data.csv"
     metadata_file = Path(reference_dir) / "reference_metadata.json"
@@ -126,7 +126,7 @@ def verify_reference_integrity(reference_dir: str = "/app/monitoring/reference")
             f"Reference data may have been modified."
         )
 
-    print("✅ Reference integrity verified")
+    logger.info(f"Reference integrity verified: {reference_dir}")
     return True
 
 
@@ -135,5 +135,6 @@ if __name__ == "__main__":
 
     if len(sys.argv) > 1 and sys.argv[1] == "verify":
         verify_reference_integrity()
+        print("✅ Reference integrity verified")
     else:
         bootstrap_from_training_data()

@@ -1,17 +1,14 @@
 """
-Scientific drift injection engine.
+Drift injection for the scenario script (--scenario covariate / population).
 
-Supports three types of drift:
-1. Covariate Shift: Feature distribution changes
-2. Population Shift: Class balance changes
-3. Concept Drift: Feature-target relationship changes
+Two kinds of drift:
+1. Covariate shift: a feature's distribution changes (scaled or shifted)
+2. Population shift: the share of defaulters changes (resampling by class)
 
-All drift is logged for reproducibility.
+Every injection is logged (monitoring/drift_injections/drift_log.json) for reproducibility.
 """
 
 import pandas as pd
-import numpy as np
-from typing import Dict, List, Tuple
 import logging
 from .drift_logger import get_drift_logger
 
@@ -34,7 +31,6 @@ class DriftInjector:
         """
         self.random_seed = random_seed
         self.drift_logger = get_drift_logger()
-        np.random.seed(random_seed)
 
     # ================================================================
     # 1. COVARIATE SHIFT: Feature distribution changes
@@ -185,83 +181,3 @@ class DriftInjector:
         )
 
         return data_shifted
-
-    # ================================================================
-    # 3. CONCEPT DRIFT: Relationship between features and target changes
-    # ================================================================
-
-    def inject_concept_drift_noise(
-        self, data: pd.DataFrame, feature: str, noise_std: float, reason: str
-    ) -> pd.DataFrame:
-        """
-        Add noise to feature-target relationship.
-
-        Example: Credit score becomes less predictive (random noise added)
-
-        Args:
-            data: Input dataframe
-            feature: Feature to add noise to
-            noise_std: Standard deviation of noise
-            reason: Why this drift is being injected
-
-        Returns:
-            Modified dataframe
-        """
-        data = data.copy()
-
-        # Add Gaussian noise
-        noise = np.random.normal(0, noise_std, size=len(data))
-        data[feature] = data[feature] + noise
-
-        logger.info(f"Concept drift (noise): {feature}")
-        logger.info(f"  Noise std: {noise_std}")
-
-        # Log drift event
-        self.drift_logger.log_drift_event(
-            drift_type="concept_drift_noise",
-            affected_features=[feature],
-            magnitude=noise_std,
-            reason=reason,
-            metadata={"noise_type": "gaussian", "noise_std": float(noise_std)},
-        )
-
-        return data
-
-    def inject_concept_drift_flip(
-        self, data: pd.DataFrame, target_column: str, flip_probability: float, reason: str
-    ) -> pd.DataFrame:
-        """
-        Randomly flip target labels.
-
-        Example: Label noise increases (data quality degradation)
-
-        Args:
-            data: Input dataframe
-            target_column: Target variable
-            flip_probability: Probability of flipping each label
-            reason: Why this drift is being injected
-
-        Returns:
-            Modified dataframe
-        """
-        data = data.copy()
-
-        # Randomly flip labels
-        flip_mask = np.random.random(len(data)) < flip_probability
-        data.loc[flip_mask, target_column] = 1 - data.loc[flip_mask, target_column]
-
-        n_flipped = flip_mask.sum()
-
-        logger.info(f"Concept drift (label flip): {target_column}")
-        logger.info(f"  Flipped {n_flipped} labels ({n_flipped / len(data) * 100:.1f}%)")
-
-        # Log drift event
-        self.drift_logger.log_drift_event(
-            drift_type="concept_drift_flip",
-            affected_features=[target_column],
-            magnitude=flip_probability,
-            reason=reason,
-            metadata={"labels_flipped": int(n_flipped), "flip_rate": float(flip_probability)},
-        )
-
-        return data

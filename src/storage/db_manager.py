@@ -1,15 +1,15 @@
 """
 Database connection manager.
 
-Uses PostgreSQL (Airflow's existing database).
+Uses the MLOps PostgreSQL database (postgres-mlops), separate from Airflow's.
 Connection pooling for efficiency.
 """
 
-import psycopg2
 from psycopg2.pool import SimpleConnectionPool
 from contextlib import contextmanager
-import os
 import logging
+
+from src.config import settings
 
 logger = logging.getLogger(__name__)
 
@@ -18,7 +18,7 @@ class DatabaseManager:
     """
     Manage PostgreSQL connections.
 
-    Uses Airflow's PostgreSQL instance (already running).
+    Uses the dedicated MLOps PostgreSQL database (postgres-mlops service).
     """
 
     _pool = None
@@ -27,13 +27,12 @@ class DatabaseManager:
     def initialize_pool(cls):
         """Initialize connection pool."""
         if cls._pool is None:
-            # Use Airflow's PostgreSQL (or configure separately)
             db_config = {
-                "host": os.getenv("POSTGRES_HOST", "postgres"),
-                "port": int(os.getenv("POSTGRES_PORT", "5432")),
-                "database": os.getenv("MLOPS_DB_NAME", "mlops"),  # Separate DB from Airflow
-                "user": os.getenv("POSTGRES_USER", "airflow"),
-                "password": os.getenv("POSTGRES_PASSWORD", "airflow"),
+                "host": settings.POSTGRES_HOST,
+                "port": settings.POSTGRES_PORT,
+                "database": settings.MLOPS_DB_NAME,  # Separate DB from Airflow
+                "user": settings.POSTGRES_USER,
+                "password": settings.POSTGRES_PASSWORD,
             }
 
             cls._pool = SimpleConnectionPool(minconn=1, maxconn=10, **db_config)
@@ -84,7 +83,7 @@ class DatabaseManager:
             cur = conn.cursor()
             cur.execute(query, params)
             rowcount = cur.rowcount
-            logger.info(f"✅ EXECUTED: {query[:50]}... (rows affected: {rowcount})")
+            logger.debug(f"Executed: {query[:50]}... (rows affected: {rowcount})")
 
             if cur.description:  # SELECT query
                 return cur.fetchall()

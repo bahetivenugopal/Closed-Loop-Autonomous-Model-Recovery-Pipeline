@@ -14,7 +14,7 @@ services:
     networks:
       - mlops-network
     healthcheck:
-      test: [ "CMD", "pg_isready", "-U", "${AIRFLOW_DB_USER}" ]
+      test: [ "CMD", "pg_isready", "-U", "${AIRFLOW_DB_USER}", "-d", "${AIRFLOW_DB_NAME}" ]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -38,7 +38,7 @@ services:
     networks:
       - mlops-network
     healthcheck:
-      test: [ "CMD", "pg_isready", "-U", "${POSTGRES_USER}" ]
+      test: [ "CMD", "pg_isready", "-U", "${POSTGRES_USER}", "-d", "${MLOPS_DB_NAME}" ]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -52,13 +52,14 @@ services:
     container_name: mlflow-server
     ports:
       - "5000:5000"
-    environment:
-      GUNICORN_WORKERS: "2"
-      GUNICORN_TIMEOUT: "300"
     volumes:
       - ./mlflow:/mlflow
+    # MLflow clients write artifacts straight into ./mlflow/artifacts: the API as root, the
+    # Airflow tasks as user 'airflow' (uid 50000). Make the folder writable for both before the
+    # first run creates it as root-only. --workers 2: gunicorn workers of the server (default 4).
     command: >
-      mlflow server --backend-store-uri sqlite:///mlflow/mlflow.db --default-artifact-root /mlflow/artifacts --host 0.0.0.0 --port 5000
+      sh -c "mkdir -p /mlflow/artifacts && chmod 777 /mlflow/artifacts &&
+             mlflow server --backend-store-uri sqlite:///mlflow/mlflow.db --default-artifact-root /mlflow/artifacts --host 0.0.0.0 --port 5000 --workers 2"
     networks:
       - mlops-network
     healthcheck:
@@ -87,21 +88,40 @@ services:
     environment:
       - AIRFLOW__CORE__EXECUTOR=LocalExecutor
       - AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=postgresql+psycopg2://${AIRFLOW_DB_USER}:${AIRFLOW_DB_PASSWORD}@postgres/${AIRFLOW_DB_NAME}
-      - AIRFLOW__CORE__SQL_ALCHEMY_CONN=postgresql+psycopg2://${AIRFLOW_DB_USER}:${AIRFLOW_DB_PASSWORD}@postgres/${AIRFLOW_DB_NAME}
       - AIRFLOW__CORE__FERNET_KEY=${AIRFLOW_FERNET_KEY}
       - AIRFLOW__CORE__LOAD_EXAMPLES=False
       - AIRFLOW__WEBSERVER__EXPOSE_CONFIG=False
       - AIRFLOW__WEBSERVER__SECRET_KEY=${AIRFLOW_SECRET_KEY}
-      - AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION=True
+      # 2 gunicorn workers instead of the default 4, to save ~300 MB of RAM
+      - AIRFLOW__WEBSERVER__WORKERS=2
+      # New DAGs start unpaused, so the drift trigger's runs execute on a fresh install
+      - AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION=False
+      # REST API: basic auth for the monitoring job's drift trigger, session auth for the UI
+      - AIRFLOW__API__AUTH_BACKENDS=airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session
+      # Read by the 'airflow users create' step in the startup command below
+      - AIRFLOW_USERNAME=${AIRFLOW_USERNAME}
+      - AIRFLOW_PASSWORD=${AIRFLOW_PASSWORD}
+      - AIRFLOW_EMAIL=${AIRFLOW_EMAIL}
       - MLFLOW_TRACKING_URI=${MLFLOW_TRACKING_URI}
       - POSTGRES_HOST=${POSTGRES_HOST}
       - POSTGRES_PORT=${POSTGRES_PORT}
       - MLOPS_DB_NAME=${MLOPS_DB_NAME}
       - POSTGRES_USER=${POSTGRES_USER}
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      # Retraining check and evaluation gate (defaults: src/config.py)
+      - MIN_LABELED_SAMPLES=${MIN_LABELED_SAMPLES:-200}
+      - MIN_LABEL_COVERAGE_PCT=${MIN_LABEL_COVERAGE_PCT:-30.0}
+      - GATE_MIN_SAMPLES=${GATE_MIN_SAMPLES:-200}
+      - GATE_MIN_POSITIVES=${GATE_MIN_POSITIVES:-20}
+      - GATE_MIN_AUC_IMPROVEMENT_PCT=${GATE_MIN_AUC_IMPROVEMENT_PCT:-2.0}
+      - GATE_MAX_BRIER_DEGRADATION=${GATE_MAX_BRIER_DEGRADATION:-0.01}
+      - GATE_MAX_SEGMENT_REGRESSION_PCT=${GATE_MAX_SEGMENT_REGRESSION_PCT:-5.0}
+      - PROMOTION_COOLDOWN_DAYS=${PROMOTION_COOLDOWN_DAYS:-7}
+      - DRIFT_TRIGGER_THRESHOLD=${DRIFT_TRIGGER_THRESHOLD:-0.3}
     volumes:
       - ./airflow/dags:/opt/airflow/dags
       - ./src:/app/src
+      - ./scripts:/app/scripts
       - ./monitoring:/app/monitoring
       - ./mlflow:/mlflow
     ports:
@@ -138,23 +158,32 @@ services:
     environment:
       - AIRFLOW__CORE__EXECUTOR=LocalExecutor
       - AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=postgresql+psycopg2://${AIRFLOW_DB_USER}:${AIRFLOW_DB_PASSWORD}@postgres/${AIRFLOW_DB_NAME}
-      - AIRFLOW__CORE__SQL_ALCHEMY_CONN=postgresql+psycopg2://${AIRFLOW_DB_USER}:${AIRFLOW_DB_PASSWORD}@postgres/${AIRFLOW_DB_NAME}
       - AIRFLOW__CORE__FERNET_KEY=${AIRFLOW_FERNET_KEY}
       - AIRFLOW__WEBSERVER__SECRET_KEY=${AIRFLOW_SECRET_KEY}
       - AIRFLOW__CORE__LOAD_EXAMPLES=False
+      - AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION=False
       - MLFLOW_TRACKING_URI=${MLFLOW_TRACKING_URI}
-      - MLFLOW_HOME=/home/airflow/.mlflow
       - POSTGRES_HOST=${POSTGRES_HOST}
       - POSTGRES_PORT=${POSTGRES_PORT}
       - MLOPS_DB_NAME=${MLOPS_DB_NAME}
       - POSTGRES_USER=${POSTGRES_USER}
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      # Retraining check and evaluation gate (defaults: src/config.py)
+      - MIN_LABELED_SAMPLES=${MIN_LABELED_SAMPLES:-200}
+      - MIN_LABEL_COVERAGE_PCT=${MIN_LABEL_COVERAGE_PCT:-30.0}
+      - GATE_MIN_SAMPLES=${GATE_MIN_SAMPLES:-200}
+      - GATE_MIN_POSITIVES=${GATE_MIN_POSITIVES:-20}
+      - GATE_MIN_AUC_IMPROVEMENT_PCT=${GATE_MIN_AUC_IMPROVEMENT_PCT:-2.0}
+      - GATE_MAX_BRIER_DEGRADATION=${GATE_MAX_BRIER_DEGRADATION:-0.01}
+      - GATE_MAX_SEGMENT_REGRESSION_PCT=${GATE_MAX_SEGMENT_REGRESSION_PCT:-5.0}
+      - PROMOTION_COOLDOWN_DAYS=${PROMOTION_COOLDOWN_DAYS:-7}
+      - DRIFT_TRIGGER_THRESHOLD=${DRIFT_TRIGGER_THRESHOLD:-0.3}
     volumes:
       - ./airflow/dags:/opt/airflow/dags
       - ./src:/app/src
+      - ./scripts:/app/scripts
       - ./monitoring:/app/monitoring
       - ./mlflow:/mlflow
-      - airflow-mlflow-cache:/home/airflow/.mlflow
     networks:
       - mlops-network
     restart: unless-stopped
@@ -182,10 +211,29 @@ services:
       - MLOPS_DB_NAME=${MLOPS_DB_NAME}
       - POSTGRES_USER=${POSTGRES_USER}
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - MODEL_REFRESH_SECONDS=${MODEL_REFRESH_SECONDS:-30}
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-*}
+      # The scenario script (scripts/scenarios/) runs monitoring and reads the gate settings
+      # inside this container, so it gets the same values as monitoring-job and Airflow
+      - PROMOTION_COOLDOWN_DAYS=${PROMOTION_COOLDOWN_DAYS:-7}
+      - GATE_MIN_SAMPLES=${GATE_MIN_SAMPLES:-200}
+      - GATE_MIN_POSITIVES=${GATE_MIN_POSITIVES:-20}
+      # Monitoring, drift reports and the drift -> retraining trigger (defaults: src/config.py)
+      - MONITORING_MIN_SAMPLES=${MONITORING_MIN_SAMPLES:-200}
+      - DRIFT_HTML_REPORTS=${DRIFT_HTML_REPORTS:-on_drift}
+      - DRIFT_REPORT_RETENTION=${DRIFT_REPORT_RETENTION:-50}
+      - DRIFT_AUTO_RETRAIN=${DRIFT_AUTO_RETRAIN:-true}
+      - DRIFT_TRIGGER_THRESHOLD=${DRIFT_TRIGGER_THRESHOLD:-0.3}
+      - DRIFT_TRIGGER_DEBOUNCE_MINUTES=${DRIFT_TRIGGER_DEBOUNCE_MINUTES:-60}
+      - AIRFLOW_API_URL=${AIRFLOW_API_URL:-http://airflow-webserver:8080/api/v1}
+      - AIRFLOW_USERNAME=${AIRFLOW_USERNAME}
+      - AIRFLOW_PASSWORD=${AIRFLOW_PASSWORD}
     volumes:
       - ./src:/app/src
+      - ./scripts:/app/scripts
       - ./monitoring:/app/monitoring
       - ./mlflow:/mlflow
+      - ./data:/app/data
     networks:
       - mlops-network
     healthcheck:
@@ -219,6 +267,16 @@ services:
       - MLOPS_DB_NAME=${MLOPS_DB_NAME}
       - POSTGRES_USER=${POSTGRES_USER}
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      # Monitoring, drift reports and the drift -> retraining trigger (defaults: src/config.py)
+      - MONITORING_MIN_SAMPLES=${MONITORING_MIN_SAMPLES:-200}
+      - DRIFT_HTML_REPORTS=${DRIFT_HTML_REPORTS:-on_drift}
+      - DRIFT_REPORT_RETENTION=${DRIFT_REPORT_RETENTION:-50}
+      - DRIFT_AUTO_RETRAIN=${DRIFT_AUTO_RETRAIN:-true}
+      - DRIFT_TRIGGER_THRESHOLD=${DRIFT_TRIGGER_THRESHOLD:-0.3}
+      - DRIFT_TRIGGER_DEBOUNCE_MINUTES=${DRIFT_TRIGGER_DEBOUNCE_MINUTES:-60}
+      - AIRFLOW_API_URL=${AIRFLOW_API_URL:-http://airflow-webserver:8080/api/v1}
+      - AIRFLOW_USERNAME=${AIRFLOW_USERNAME}
+      - AIRFLOW_PASSWORD=${AIRFLOW_PASSWORD}
     volumes:
       - ./src:/app/src
       - ./monitoring:/app/monitoring
@@ -246,10 +304,10 @@ services:
       - postgres-mlops
     networks:
       - mlops-network
+    restart: unless-stopped
 
 volumes:
   postgres-db-volume:
-  airflow-mlflow-cache:
   postgres-mlops-volume:
 
 networks:

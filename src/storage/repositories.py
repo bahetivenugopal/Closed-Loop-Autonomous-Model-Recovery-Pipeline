@@ -1,11 +1,7 @@
 """
-Repository layer (CORRECTED).
+Repository layer: one class per table of the MLOps database.
 
-Fixes:
-1. Removed num_labeled, coverage_pct from monitoring_metrics
-2. Renamed drift_share → feature_drift_ratio
-3. Removed gate_results JSONB
-4. Fixed SQL INTERVAL parameterization bug
+Tables and views are defined in scripts/db/schema.sql and described in docs/database.md.
 """
 
 import uuid
@@ -21,7 +17,8 @@ class MonitoringMetricsRepository:
     """
     Repository for monitoring_metrics table.
 
-    ✅ CRITICAL: This table does NOT track labels (asynchronous).
+    Labels arrive asynchronously, so label counts are not stored here: retraining_decisions
+    records them at decision time.
     """
 
     def __init__(self):
@@ -35,13 +32,10 @@ class MonitoringMetricsRepository:
         proxy_metrics: Dict,
         drift_summary: Dict,
         drift_summary_ref: str = None,
+        retraining_triggered: bool = False,
     ) -> str:
         """
         Insert monitoring metrics.
-
-        ✅ FIXED: Removed num_labeled, coverage_pct (don't belong here)
-        ✅ FIXED: Renamed drift_share → feature_drift_ratio
-        ✅ REMOVED: drift_report_ref (not needed, we have drift_summary_ref)
 
         Args:
             timestamp: Monitoring run timestamp
@@ -50,6 +44,7 @@ class MonitoringMetricsRepository:
             proxy_metrics: Dict with proxy metrics
             drift_summary: Dict with drift detection results
             drift_summary_ref: Reference to drift summary file
+            retraining_triggered: Whether this run triggered the retraining DAG
 
         Returns:
             Record ID (UUID)
@@ -61,9 +56,9 @@ class MonitoringMetricsRepository:
             id, timestamp, lookback_hours, num_predictions,
             positive_rate, probability_mean, probability_std, entropy,
             dataset_drift_detected, feature_drift_ratio, num_drifted_features,
-            drift_summary_ref
+            drift_summary_ref, retraining_triggered
         ) VALUES (
-            %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+            %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
         )
         """
 
@@ -77,9 +72,10 @@ class MonitoringMetricsRepository:
             proxy_metrics.get("probability_std"),
             proxy_metrics.get("entropy"),
             drift_summary.get("dataset_drift_detected", False),
-            drift_summary.get("feature_drift_ratio", 0.0),  # ✅ RENAMED
+            drift_summary.get("feature_drift_ratio", 0.0),
             drift_summary.get("num_drifted_features", 0),
             drift_summary_ref,
+            bool(retraining_triggered),
         )
 
         self.db.execute_query(query, params)
@@ -87,60 +83,26 @@ class MonitoringMetricsRepository:
 
         return record_id
 
-    def get_recent(self, limit: int = 100) -> List[Dict]:
-        """Get recent monitoring metrics."""
+    def triggered_within(self, minutes: int) -> bool:
+        """True if a monitoring run triggered retraining in the last `minutes` (debounce)."""
+        # timestamps are written as naive UTC (container time), so compare in UTC
         query = """
-        SELECT * FROM v_recent_monitoring
-        LIMIT %s
+        SELECT EXISTS (
+            SELECT 1 FROM monitoring_metrics
+            WHERE retraining_triggered
+              AND timestamp > (NOW() AT TIME ZONE 'UTC') - (%s * INTERVAL '1 minute')
+        )
         """
-
-        rows = self.db.execute_query(query, (limit,))
-
-        columns = [
-            "timestamp",
-            "num_predictions",
-            "feature_drift_ratio",
-            "dataset_drift_detected",
-            "positive_rate",
-            "entropy",
-        ]
-
-        return [dict(zip(columns, row)) for row in rows]
-
-    def get_drift_trend(self, days: int = 7) -> List[Dict]:
-        """
-        Get drift trend over time.
-
-        ✅ FIXED: SQL INTERVAL parameterization bug
-        """
-        query = """
-        SELECT
-            timestamp,
-            feature_drift_ratio,
-            num_drifted_features,
-            dataset_drift_detected
-        FROM monitoring_metrics
-        WHERE timestamp > NOW() - (%s * INTERVAL '1 day')
-        ORDER BY timestamp
-        """
-
-        rows = self.db.execute_query(query, (days,))  # ✅ FIXED
-
-        columns = [
-            "timestamp",
-            "feature_drift_ratio",
-            "num_drifted_features",
-            "dataset_drift_detected",
-        ]
-        return [dict(zip(columns, row)) for row in rows]
+        rows = self.db.execute_query(query, (int(minutes),))
+        return bool(rows and rows[0][0])
 
 
 class RetrainingDecisionsRepository:
     """
     Repository for retraining_decisions table.
 
-    ✅ ADDED: labeled_samples, coverage_pct (moved FROM monitoring_metrics)
-    ✅ REMOVED: gate_results JSONB (store in files)
+    Each row also records the label data at decision time (labeled_samples, coverage_pct).
+    The full gate results are kept in the JSON decision records written by ModelPromoter.
     """
 
     def __init__(self):
@@ -157,10 +119,6 @@ class RetrainingDecisionsRepository:
     ) -> str:
         """
         Insert retraining decision.
-
-        ✅ FIXED: Removed gate_results JSONB
-        ✅ FIXED: Renamed drift_share → feature_drift_ratio
-        ✅ ADDED: labeled_samples, coverage_pct
 
         Args:
             timestamp: Decision timestamp
@@ -182,10 +140,10 @@ class RetrainingDecisionsRepository:
             labeled_samples, coverage_pct,
             failed_gate, reason,
             shadow_model_version, production_model_version,
-            f1_improvement_pct, brier_change,
+            f1_improvement_pct, auc_improvement_pct, brier_change,
             drift_summary_ref, evaluation_report_ref
         ) VALUES (
-            %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+            %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
         )
         """
 
@@ -256,6 +214,7 @@ class RetrainingDecisionsRepository:
             decision_details.get("shadow_model_version"),
             decision_details.get("production_model_version"),
             decision_details.get("f1_improvement_pct"),
+            decision_details.get("auc_improvement_pct"),
             decision_details.get("brier_change"),
             decision_details.get("drift_summary_ref"),
             decision_details.get("evaluation_report_ref"),
@@ -290,59 +249,30 @@ class RetrainingDecisionsRepository:
 
         return [dict(zip(columns, row)) for row in rows]
 
-    def count_by_action(self) -> Dict:
-        """Count decisions by action."""
-        query = """
-        SELECT action, COUNT(*) as count
-        FROM retraining_decisions
-        GROUP BY action
-        """
+    def count_by_action(self) -> Dict[str, int]:
+        """Number of decisions per action (train/skip/promote/reject)."""
+        rows = self.db.execute_query(
+            "SELECT action, COUNT(*) FROM retraining_decisions GROUP BY action"
+        )
+        return {row[0]: int(row[1]) for row in rows}
 
-        rows = self.db.execute_query(query)
-        return {row[0]: row[1] for row in rows}
+    def get_last_promotion_time(self) -> Optional[datetime]:
+        """Timestamp of the most recent 'promote' decision (None if there is none)."""
+        rows = self.db.execute_query(
+            "SELECT max(timestamp) FROM retraining_decisions WHERE action = 'promote'"
+        )
+        return rows[0][0] if rows else None
 
 
 class ModelVersionsRepository:
     """
     Repository for model_versions table.
 
-    ✅ CONSTRAINT ENFORCED: Only ONE model in Production (via partial unique index)
+    The partial unique index one_production_model allows one Production row per model.
     """
 
     def __init__(self):
         self.db = get_db_manager()
-
-    def insert(
-        self,
-        model_name: str,
-        version: Any,
-        stage: str = "Archived",
-        training_context: Dict = None,
-        metrics: Dict = None,
-        decision_id: str = None,
-        **kwargs,
-    ):
-        """
-        Insert model version (delegates to insert_or_update with normalized parameters).
-        """
-        if training_context is None:
-            training_context = {}
-
-        if "mlflow_run_id" in kwargs and "training_run_id" not in training_context:
-            training_context["training_run_id"] = kwargs["mlflow_run_id"]
-        if "status" in kwargs and stage == "Archived":
-            stage = "Archived" if kwargs["status"] == "rejected" else kwargs["status"]
-        if "timestamp" in kwargs and "archived_at" not in training_context:
-            training_context["archived_at"] = str(kwargs["timestamp"])
-
-        return self.insert_or_update(
-            model_name=model_name,
-            version=int(version),
-            stage=stage,
-            training_context=training_context,
-            metrics=metrics,
-            decision_id=decision_id,
-        )
 
     def insert_or_update(
         self,
@@ -356,8 +286,11 @@ class ModelVersionsRepository:
         """
         Insert or update model version.
 
-        ✅ Database enforces: Only ONE model can be in Production
-        (Will raise error if violated)
+        On conflict the stage and lifecycle timestamps are overwritten; decision_id,
+        trained_at and the metrics are only updated when the new value is provided.
+
+        Recording a second Production row for a model raises an error (one_production_model
+        index): call archive_production_version first.
         """
         if training_context is None:
             training_context = {}
@@ -367,29 +300,40 @@ class ModelVersionsRepository:
             model_name, version, stage,
             trained_at, promoted_at, archived_at,
             trigger_reason, training_run_id,
-            f1_score, brier_score, num_samples,
+            f1_score, brier_score, roc_auc, num_samples,
             feature_drift_ratio_at_training,
             decision_id
         ) VALUES (
-            %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+            %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
         )
         ON CONFLICT (model_name, version)
         DO UPDATE SET
             stage = EXCLUDED.stage,
             promoted_at = EXCLUDED.promoted_at,
             archived_at = EXCLUDED.archived_at,
+            trained_at = COALESCE(EXCLUDED.trained_at, model_versions.trained_at),
+            f1_score = COALESCE(EXCLUDED.f1_score, model_versions.f1_score),
+            brier_score = COALESCE(EXCLUDED.brier_score, model_versions.brier_score),
+            roc_auc = COALESCE(EXCLUDED.roc_auc, model_versions.roc_auc),
+            num_samples = COALESCE(EXCLUDED.num_samples, model_versions.num_samples),
+            decision_id = COALESCE(EXCLUDED.decision_id, model_versions.decision_id),
             updated_at = CURRENT_TIMESTAMP
         """
 
         f1_score = None
         brier_score = None
+        roc_auc = None
         num_samples = None
 
         if metrics:
             if "primary_metrics" in metrics:
                 f1_score = metrics["primary_metrics"].get("f1_score")
+                roc_auc = metrics["primary_metrics"].get("roc_auc")
             elif "f1_score" in metrics:
                 f1_score = metrics.get("f1_score")
+
+            if roc_auc is None and "roc_auc" in metrics:
+                roc_auc = metrics.get("roc_auc")
 
             if "calibration_metrics" in metrics:
                 brier_score = metrics["calibration_metrics"].get("brier_score")
@@ -409,6 +353,7 @@ class ModelVersionsRepository:
             training_context.get("training_run_id"),
             f1_score,
             brier_score,
+            roc_auc,
             num_samples,
             training_context.get("feature_drift_ratio_at_training"),
             decision_id,
@@ -417,24 +362,33 @@ class ModelVersionsRepository:
         self.db.execute_query(query, params)
         logger.info(f"Upserted model version: {model_name} v{version} ({stage})")
 
-    def get_timeline(self) -> List[Dict]:
-        """Get model promotion timeline."""
-        query = "SELECT * FROM v_model_timeline"
+    def get_production_version(self, model_name: str) -> Optional[int]:
+        """Version recorded as Production in model_versions (None if there is none)."""
+        rows = self.db.execute_query(
+            "SELECT version FROM model_versions WHERE model_name = %s AND stage = 'Production'",
+            (model_name,),
+        )
+        return int(rows[0][0]) if rows else None
 
-        rows = self.db.execute_query(query)
+    def archive_production_version(self, model_name: str, archived_at: Any = None) -> int:
+        """
+        Move the current Production row (if any) to Archived.
 
-        columns = [
-            "model_name",
-            "version",
-            "stage",
-            "trained_at",
-            "promoted_at",
-            "f1_score",
-            "drift_at_training",
-            "action",
-        ]
+        Call this before recording a new Production version: the one_production_model
+        unique index allows only ONE Production row per model_name.
 
-        return [dict(zip(columns, row)) for row in rows]
+        Returns:
+            Number of rows archived (0 or 1)
+        """
+        query = """
+        UPDATE model_versions
+        SET stage = 'Archived', archived_at = %s, updated_at = CURRENT_TIMESTAMP
+        WHERE model_name = %s AND stage = 'Production'
+        """
+
+        rowcount = self.db.execute_query(query, (archived_at or datetime.now(), model_name))
+        logger.info(f"Archived {rowcount} Production row(s) for {model_name}")
+        return rowcount
 
 
 class PredictionsRepository:
@@ -487,7 +441,7 @@ class PredictionsRepository:
         )
 
         self.db.execute_query(query, params)
-        logger.info(f"Persisted prediction {prediction_id} to database")
+        logger.debug(f"Persisted prediction {prediction_id} to database")
         return prediction_id
 
     def get_by_id(self, prediction_id: str) -> Optional[Dict]:
@@ -603,23 +557,8 @@ class LabelsRepository:
         )
 
         self.db.execute_query(query, params)
-        logger.info(f"Persisted label for prediction {prediction_id} (label={true_label})")
+        logger.debug(f"Persisted label for prediction {prediction_id} (label={true_label})")
         return prediction_id
-
-    def get_by_prediction_id(self, prediction_id: str) -> Optional[Dict]:
-        """Fetch ground truth label by prediction ID."""
-        query = "SELECT prediction_id, true_label, label_timestamp, label_source, days_delayed FROM labels WHERE prediction_id = %s"
-        rows = self.db.execute_query(query, (prediction_id,))
-        if not rows:
-            return None
-        r = rows[0]
-        return {
-            "prediction_id": r[0],
-            "true_label": r[1],
-            "label_timestamp": r[2],
-            "label_source": r[3],
-            "days_delayed": r[4],
-        }
 
     def get_labeled_predictions(self, limit: Optional[int] = None) -> List[Dict]:
         """Get dataset of predictions joined with ground truth labels."""

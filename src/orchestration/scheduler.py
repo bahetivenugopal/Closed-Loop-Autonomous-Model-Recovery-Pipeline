@@ -1,19 +1,20 @@
 """
-Simple scheduler for monitoring jobs.
+Monitoring loop (the monitoring-job service).
 
-MINIMAL CHANGES: Already a dumb scheduler, just verify DB connection at startup.
+Runs the monitoring job every MONITORING_INTERVAL seconds on the last MONITORING_LOOKBACK
+hours of predictions. Checks the database connection at startup and skips runs while an
+end-to-end scenario holds the pause lock (see monitoring_pause.py).
 """
 
 import time
 import logging
 from datetime import datetime
 from typing import Callable
-import sys
 import signal
+from src.config import settings
 from src.monitoring.monitoring_job import run_monitoring_job
-from src.storage.db_manager import get_db_manager  # ✅ NEW
-
-sys.path.append("/app")
+from src.orchestration.monitoring_pause import SCENARIO_LOCK_PATH, background_monitoring_paused
+from src.storage.db_manager import get_db_manager
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
@@ -25,7 +26,7 @@ class SimpleScheduler:
     """
     Minimal scheduler for running monitoring jobs at fixed intervals.
 
-    ✅ NEW: Verifies database connection at startup
+    Verifies the database connection at startup.
     """
 
     def __init__(self, interval_seconds: int, job_function: Callable, lookback_hours: int = 24):
@@ -38,7 +39,6 @@ class SimpleScheduler:
         signal.signal(signal.SIGINT, self._signal_handler)
         signal.signal(signal.SIGTERM, self._signal_handler)
 
-        # ✅ NEW: Verify database connection
         self._verify_database()
 
         logger.info(f"Scheduler initialized: interval={interval_seconds}s")
@@ -59,13 +59,24 @@ class SimpleScheduler:
         self.running = False
 
     def run_once(self) -> dict:
-        """Execute job once."""
+        """Execute job once (skipped while an end-to-end scenario holds the pause lock)."""
+        if background_monitoring_paused():
+            logger.info(
+                f"Scheduled monitoring run skipped: an end-to-end scenario is running "
+                f"({SCENARIO_LOCK_PATH})"
+            )
+            return {"status": "paused"}
+
         logger.info(f"Executing scheduled job: {datetime.now().isoformat()}")
 
         try:
             results = self.job_function(lookback_hours=self.lookback_hours)
 
             status = results.get("status", "unknown")
+            if status == "insufficient_data":
+                status = (
+                    f"{status} ({results.get('num_predictions')}/{results.get('min_required')})"
+                )
             logger.info(f"Job completed with status: {status}")
 
             return results
@@ -112,11 +123,9 @@ class SimpleScheduler:
 
 def main():
     """Main entry point for monitoring scheduler."""
-    import os
-
     # Read configuration
-    interval = int(os.getenv("MONITORING_INTERVAL", "300"))  # Default: 5 minutes
-    lookback = int(os.getenv("MONITORING_LOOKBACK", "24"))  # Default: 24 hours
+    interval = settings.MONITORING_INTERVAL  # Default: 5 minutes
+    lookback = settings.MONITORING_LOOKBACK_HOURS  # Default: 24 hours
 
     # Validate configuration
     if interval < 60:

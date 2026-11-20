@@ -41,9 +41,9 @@ jobs:
 
       - name: Run Flake8 linter
         run: |
-          flake8 src/ tests/ --max-line-length=120 --exclude=venv,.venv,__pycache__
+          flake8
 
-      - name: Run MyPy strict type checking
+      - name: Run mypy type check
         run: |
           mypy src/
 
@@ -201,14 +201,15 @@ jobs:
 
       - name: Create Staging .env Configuration
         run: |
-          cat << 'EOF' > .env
+          # Throwaway credentials for this run only; the Airflow keys are generated per run
+          FERNET_KEY=$(python3 -c "import base64,os;print(base64.urlsafe_b64encode(os.urandom(32)).decode())")
+          WEBSERVER_SECRET_KEY=$(python3 -c "import secrets;print(secrets.token_hex(16))")
+          cat << EOF > .env
           POSTGRES_HOST=postgres-mlops
           POSTGRES_PORT=5432
           MLOPS_DB_NAME=mlops
           POSTGRES_USER=mlops
           POSTGRES_PASSWORD=staging_mlops_pass_123
-          AIRFLOW_DB_HOST=postgres
-          AIRFLOW_DB_PORT=5432
           AIRFLOW_DB_NAME=airflow
           AIRFLOW_DB_USER=airflow
           AIRFLOW_DB_PASSWORD=staging_airflow_pass_123
@@ -216,11 +217,9 @@ jobs:
           AIRFLOW_PASSWORD=admin
           AIRFLOW_EMAIL=admin@example.com
           AIRFLOW_WEBSERVER_HOST_PORT=8081
-          AIRFLOW_SECRET_KEY=k9Yp3n7sQ8tBv2LxZ4mR0uF1wE6hC5aG
-          AIRFLOW_FERNET_KEY=ZmDfcTF7_60GrrY167zsiPd67pEvs0aGOv2oasOM1Pg=
+          AIRFLOW_SECRET_KEY=${WEBSERVER_SECRET_KEY}
+          AIRFLOW_FERNET_KEY=${FERNET_KEY}
           MLFLOW_TRACKING_URI=http://mlflow:5000
-          MLFLOW_USERNAME=admin
-          MLFLOW_PASSWORD=admin
           PGADMIN_EMAIL=admin@admin.com
           PGADMIN_PASSWORD=admin
           MONITORING_INTERVAL=300
@@ -278,40 +277,7 @@ jobs:
             exit 1
           fi
 
-      - name: Automated Staging Rollback on Failure
-        if: failure()
-        run: |
-          echo "⚠️ Staging deployment / smoke test failed. Initiating automatic rollback..."
-          docker compose down
-          echo "✅ Staging environment rolled back safely"
-
-      - name: Tear Down Staging
+      - name: Tear Down Staging (always, also after a failure)
         if: always()
         run: |
           docker compose down
-
-  # ============================================================
-  # Stage 7: Production Promotion Gate
-  # ============================================================
-  production-promotion:
-    name: 7. Production Promotion Gate
-    runs-on: ubuntu-latest
-    needs: staging-deployment
-    if: github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main'
-    environment:
-      name: production
-      url: https://api.production.internal
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Announce Production Release
-        run: |
-          echo "🚀 Staging health and smoke tests passed successfully."
-          echo "Deploying immutable release ${{ github.sha }} to Production..."
-          echo "Model governance: Models are independently evaluated via EvaluationGate before promotion."
-
-      - name: Production Post-Deploy Verification
-        run: |
-          echo "Verifying Production endpoints..."
-          echo "Production deployment and gate validation confirmed."

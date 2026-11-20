@@ -1,32 +1,39 @@
 """
-Drift signal checker for retraining triggers.
+Drift signal checker.
 
-Reads drift reports from Phase 3 monitoring and determines if retraining is needed.
+Reads the drift summaries the monitoring job wrote in the last `lookback_hours` and reports
+whether any reached the drift threshold, with the drifted features. The retraining DAG records
+this as the drift context of its decision; the trigger that starts the DAG on drift is
+src/orchestration/retraining_trigger.py.
 """
 
-import pandas as pd
 import json
 from pathlib import Path
-from datetime import datetime, timedelta
-from typing import Dict, Tuple, List, Any
+from datetime import datetime, timedelta, timezone
+from typing import Dict, Tuple, List, Any, Optional
 import logging
+
+from src.config import settings
 
 logger = logging.getLogger(__name__)
 
 
 class DriftSignalChecker:
     """
-    Check if drift signals warrant retraining.
+    Summarise recent drift signals (drift share and drifted features).
     """
 
     def __init__(
         self,
         reports_path: str = "/app/monitoring/reports/drift_reports",
-        drift_threshold: float = 0.3,
+        drift_threshold: Optional[float] = None,
         lookback_hours: int = 24,
     ):
         self.reports_path = Path(reports_path)
-        self.drift_threshold = drift_threshold
+        # Same threshold as the drift -> retraining trigger (DRIFT_TRIGGER_THRESHOLD)
+        self.drift_threshold = (
+            settings.DRIFT_TRIGGER_THRESHOLD if drift_threshold is None else drift_threshold
+        )
         self.lookback_hours = lookback_hours
 
     def check_drift_signals(self) -> Tuple[bool, Dict[str, Any]]:
@@ -69,7 +76,8 @@ class DriftSignalChecker:
         return drift_detected, drift_details
 
     def _get_recent_reports(self) -> List[Dict[str, Any]]:
-        cutoff_time = datetime.now() - timedelta(hours=self.lookback_hours)
+        # Summary file names carry UTC timestamps (DriftDetector._save_outputs)
+        cutoff_time = datetime.now(timezone.utc) - timedelta(hours=self.lookback_hours)
         recent_reports: List[Dict[str, Any]] = []
 
         all_files = list(self.reports_path.glob("drift_summary_*.json"))
@@ -83,7 +91,9 @@ class DriftSignalChecker:
                     f"{date_part[:4]}-{date_part[4:6]}-{date_part[6:8]} "
                     f"{time_part[:2]}:{time_part[2:4]}:{time_part[4:6]}"
                 )
-                report_time = datetime.strptime(formatted_timestamp, "%Y-%m-%d %H:%M:%S")
+                report_time = datetime.strptime(formatted_timestamp, "%Y-%m-%d %H:%M:%S").replace(
+                    tzinfo=timezone.utc
+                )
 
                 if report_time < cutoff_time:
                     continue
@@ -125,32 +135,7 @@ class DriftSignalChecker:
                             if isinstance(feat, dict) and feat.get("drift_detected", False)
                         ]
 
-            # BACKWARD COMPATIBILITY
-            if len(drifted_features) == 0 and "feature_drift_details" in report_data:
-                old_details = report_data["feature_drift_details"]
-                if isinstance(old_details, list):
-                    drifted_features = [
-                        str(f.get("feature", ""))
-                        for f in old_details
-                        if isinstance(f, dict) and f.get("drift_detected", False)
-                    ]
-
-            # SAFE CASTING: prevents mypy set() errors
-            if len(drifted_features) == 0 and "drifted_features" in report_data:
-                raw = report_data["drifted_features"]
-                if isinstance(raw, list):
-                    drifted_features = [str(x) for x in raw]
-
             return drift_score, drifted_features
 
         except Exception:
             return 0.0, []
-
-    def get_drift_summary(self) -> Dict[str, Any]:
-        should_retrain, details = self.check_drift_signals()
-        return {
-            "retraining_recommended": should_retrain,
-            "drift_details": details,
-            "threshold": self.drift_threshold,
-            "lookback_hours": self.lookback_hours,
-        }

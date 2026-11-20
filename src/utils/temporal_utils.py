@@ -5,8 +5,6 @@ Enforces time-based train/eval splits to prevent data leakage.
 """
 
 import pandas as pd
-import numpy as np
-from datetime import datetime, timedelta
 from typing import Tuple
 import logging
 
@@ -15,52 +13,9 @@ logger = logging.getLogger(__name__)
 
 class TemporalWindows:
     """
-    Manage temporal windows for training and evaluation.
-
-    CRITICAL: Evaluation window must be AFTER training window.
-    No overlap allowed.
+    Temporal train/eval split: the evaluation window starts at or after the end of the
+    training window, so no evaluation row is older than a training row (no leakage).
     """
-
-    @staticmethod
-    def add_simulated_timestamps(
-        df: pd.DataFrame,
-        start_date: str = "2020-01-01",
-        end_date: str = "2024-01-01",
-        date_column: str = "application_date",
-        random_seed: int = 42,
-    ) -> pd.DataFrame:
-        """
-        Add simulated timestamps to dataset.
-
-        Distributes rows uniformly across time period.
-
-        Args:
-            df: Input dataframe
-            start_date: Start of time period
-            end_date: End of time period
-            date_column: Name of timestamp column
-
-        Returns:
-            DataFrame with timestamp column added
-        """
-        np.random.seed(random_seed)
-
-        start = pd.to_datetime(start_date)
-        end = pd.to_datetime(end_date)
-
-        # Generate random timestamps
-        timestamps = pd.to_datetime(np.random.randint(start.value, end.value, size=len(df)))
-
-        df = df.copy()
-        df[date_column] = timestamps
-        df = df.sort_values(date_column).reset_index(drop=True)
-
-        logger.info(
-            f"Added timestamps (seed={random_seed}): "  # ✅ Log seed
-            f"{df[date_column].min()} → {df[date_column].max()}"
-        )
-
-        return df
 
     @staticmethod
     def create_temporal_split(
@@ -115,37 +70,3 @@ class TemporalWindows:
             raise ValueError("Empty evaluation window")
 
         return train_df, eval_df
-
-    @staticmethod
-    def get_recent_window(
-        df: pd.DataFrame,
-        days: int = 30,
-        date_column: str = "application_date",
-        end_date: str = None,
-    ) -> pd.DataFrame:
-        """
-        Get most recent N days of data.
-
-        Args:
-            df: Input dataframe
-            days: Number of days to look back
-            date_column: Timestamp column
-            end_date: Reference end date (default: max date in df)
-
-        Returns:
-            Filtered dataframe
-        """
-        df[date_column] = pd.to_datetime(df[date_column])
-
-        if end_date is None:
-            end = df[date_column].max()
-        else:
-            end = pd.to_datetime(end_date)
-
-        start = end - timedelta(days=days)
-
-        filtered = df[(df[date_column] >= start) & (df[date_column] <= end)].copy()
-
-        logger.info(f"Recent window: {start} → {end} ({len(filtered)} samples)")
-
-        return filtered

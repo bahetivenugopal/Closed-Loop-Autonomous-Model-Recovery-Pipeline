@@ -7,9 +7,10 @@ Stores raw features for replay-based evaluation and drift analysis in PostgreSQL
 import logging
 import uuid
 from datetime import datetime
-from typing import Dict, Any, List, Optional
+from typing import Optional
 import pandas as pd
 
+from src.features.schema import FEATURE_COLUMNS
 from src.storage.repositories import PredictionsRepository
 
 logger = logging.getLogger(__name__)
@@ -21,18 +22,7 @@ class PredictionLogger:
     """
 
     def __init__(self, repo: Optional[PredictionsRepository] = None):
-        self.feature_columns = [
-            "RevolvingUtilizationOfUnsecuredLines",
-            "age",
-            "NumberOfTime30_59DaysPastDueNotWorse",
-            "DebtRatio",
-            "MonthlyIncome",
-            "NumberOfOpenCreditLinesAndLoans",
-            "NumberOfTimes90DaysLate",
-            "NumberRealEstateLoansOrLines",
-            "NumberOfTime60_89DaysPastDueNotWorse",
-            "NumberOfDependents",
-        ]
+        self.feature_columns = list(FEATURE_COLUMNS)
         self.repo = repo or PredictionsRepository()
 
     def log_prediction(

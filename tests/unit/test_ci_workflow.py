@@ -1,12 +1,12 @@
 """
-Unit test suite for Phase 8: CI/CD Implementation.
+Unit tests for the CI/CD workflow (.github/workflows/ci-cd.yml).
 
 Verifies:
-1. CI/CD workflow YAML syntax and structure.
-2. All 16 logical stages represented.
-3. Presence of healthcheck, readiness probe, and inference smoke test.
-4. Rollback mechanism definition on failure.
-5. Use of immutable Docker image tags.
+1. The workflow file is valid YAML.
+2. Lint, type check, unit and integration test steps.
+3. Model validation (feature schema, reference baseline integrity).
+4. Immutable image tags and the Trivy scan.
+5. Staging probes (/health, /ready, /predict) and the tear-down after every run.
 """
 
 from pathlib import Path
@@ -15,7 +15,7 @@ import yaml
 
 
 @pytest.mark.unit
-class TestPhase8CICD:
+class TestCIWorkflow:
     """Test suite for CI/CD Pipeline."""
 
     def test_workflow_file_exists_and_parses_yaml(self):
@@ -53,6 +53,6 @@ class TestPhase8CICD:
         assert "/ready" in content
         assert "/predict" in content
 
-        # 5. Rollback on Failure
-        assert "if: failure()" in content
+        # 5. Staging is torn down after every run, also after a failure
+        assert "if: always()" in content
         assert "docker compose down" in content

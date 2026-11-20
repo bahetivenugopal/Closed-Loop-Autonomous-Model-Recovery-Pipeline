@@ -1,5 +1,5 @@
 """
-Production API with prediction logging for Phase 3 monitoring and Phase 2 reliability hardening.
+Production inference API: serves the Production model and logs every prediction for monitoring.
 
 RESPONSIBILITIES:
 - Serve predictions from Production model with strict validation
@@ -15,17 +15,16 @@ import mlflow
 import mlflow.sklearn
 import pandas as pd
 import numpy as np
-import os
+import time
 import uuid
 from pathlib import Path
 from datetime import datetime
-from typing import Optional, Dict, Any
+from typing import Optional, Dict
 import logging
-import sys
+from src.analytics.decision_threshold import DEFAULT_DECISION_THRESHOLD, get_decision_threshold
+from src.config import settings
+from src.features.schema import FEATURE_COLUMNS
 from src.storage.prediction_logger import get_prediction_logger
-
-# Add to path
-sys.path.append("/app")
 
 # Configure logging
 logging.basicConfig(
@@ -34,13 +33,13 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # MLflow configuration
-MLFLOW_TRACKING_URI = os.getenv("MLFLOW_TRACKING_URI", "http://mlflow:5000")
+MLFLOW_TRACKING_URI = settings.MLFLOW_TRACKING_URI
 mlflow.set_tracking_uri(MLFLOW_TRACKING_URI)
 
 
 def is_testing() -> bool:
     """Check if running in test mode (evaluated at runtime, not import time)."""
-    return os.getenv("TESTING", "false").lower() == "true"
+    return settings.TESTING
 
 
 MODEL_NAME = "credit-risk-model"
@@ -53,7 +52,7 @@ app = FastAPI(
 )
 
 # CORS Configuration
-allowed_origins_raw = os.getenv("ALLOWED_ORIGINS", "*")
+allowed_origins_raw = settings.ALLOWED_ORIGINS
 allowed_origins = [origin.strip() for origin in allowed_origins_raw.split(",") if origin.strip()]
 
 app.add_middleware(
@@ -86,20 +85,34 @@ async def request_correlation_middleware(request: Request, call_next):
 model = None
 model_version = None
 model_uri = None
+decision_threshold = DEFAULT_DECISION_THRESHOLD  # loaded with the model (run param)
 prediction_logger = None
 _last_checked_version = None  # Track if we've checked for updates
+_last_refresh_check = 0.0  # time.monotonic() of the last registry check
 
 
-def check_and_reload_model_if_needed():
+def check_and_reload_model_if_needed(force: bool = False):
     """
     Check if Production model has changed and reload if needed.
     This allows the API to pick up new models without restarting.
-    Called before each prediction request.
+
+    Called before each prediction request, but asks the MLflow registry at most once every
+    MODEL_REFRESH_SECONDS (a registry call costs tens of milliseconds), so a promotion is
+    picked up within that interval.
     """
     if is_testing():
         return False
 
-    global model, model_version, _last_checked_version  # noqa: F824
+    global model, model_version, _last_checked_version, _last_refresh_check  # noqa: F824
+
+    now = time.monotonic()
+    if (
+        not force
+        and model is not None
+        and now - _last_refresh_check < settings.MODEL_REFRESH_SECONDS
+    ):
+        return False
+    _last_refresh_check = now
 
     try:
         client = mlflow.tracking.MlflowClient()
@@ -195,7 +208,6 @@ class RootResponse(BaseModel):
 
     service: str
     version: str
-    phase: str
     status: str
     model_version: Optional[str] = None
 
@@ -207,7 +219,6 @@ class HealthResponse(BaseModel):
     model_loaded: bool
     model_version: Optional[str] = None
     model_stage: str
-    predictions_logged: int = 0
     message: Optional[str] = None
 
 
@@ -230,6 +241,7 @@ class ModelInfoResponse(BaseModel):
     model_name: str
     model_version: Optional[str] = None
     model_stage: str
+    decision_threshold: Optional[float] = None
     model_uri: Optional[str] = None
     run_id: Optional[str] = None
     creation_timestamp: Optional[int] = None
@@ -238,24 +250,31 @@ class ModelInfoResponse(BaseModel):
 
 def load_production_model():
     """
-    Load Production model from MLflow Registry.
+    Load Production model from MLflow Registry, with its decision threshold.
     If no Production model exists, API should log error and fail readiness.
     """
-    global model, model_version, model_uri
+    global model, model_version, model_uri, decision_threshold
 
     try:
-        model_uri = f"models:/{MODEL_NAME}/{PRODUCTION_STAGE}"
-        logger.info(f"Loading model: {model_uri}")
-        model = mlflow.sklearn.load_model(model_uri)
-
         client = mlflow.tracking.MlflowClient()
         versions = client.get_latest_versions(MODEL_NAME, stages=[PRODUCTION_STAGE])
 
         if not versions:
             raise ValueError(f"No model in {PRODUCTION_STAGE} stage")
 
-        model_version = versions[0].version
-        logger.info(f"✅ Loaded model version {model_version} from {PRODUCTION_STAGE}")
+        # Load the exact version found, so model, version and threshold always match
+        version_info = versions[0]
+        uri = f"models:/{MODEL_NAME}/{version_info.version}"
+        logger.info(f"Loading model: {uri} ({PRODUCTION_STAGE})")
+        loaded_model = mlflow.sklearn.load_model(uri)
+        loaded_threshold = get_decision_threshold(version_info.run_id, client)
+
+        model, model_version, model_uri = loaded_model, version_info.version, uri
+        decision_threshold = loaded_threshold
+        logger.info(
+            f"✅ Loaded model version {model_version} from {PRODUCTION_STAGE} "
+            f"(decision threshold {decision_threshold:.2f})"
+        )
 
     except Exception as e:
         logger.error(f"❌ Failed to load Production model: {e}")
@@ -310,7 +329,6 @@ async def root():
     return RootResponse(
         service="Credit Risk Prediction API",
         version="3.1.0",
-        phase="3 - Monitoring",
         status="healthy",
         model_version=str(model_version) if model_version else None,
     )
@@ -328,7 +346,6 @@ async def health():
         model_loaded=is_healthy,
         model_version=str(model_version) if model_version else None,
         model_stage=PRODUCTION_STAGE,
-        predictions_logged=0,
         message=None if is_healthy else "Model not loaded",
     )
 
@@ -339,7 +356,8 @@ async def ready():
     Readiness check probe.
     Verifies only the dependencies required for serving live inference:
     1. Model loaded in memory
-    2. Prediction storage directory accessible
+    2. Prediction storage (PostgreSQL) reachable: predictions are stored only there,
+       so without it the API would answer requests while losing their log
     """
     model_ready = model is not None and model_version is not None
 
@@ -353,16 +371,9 @@ async def ready():
             db = get_db_manager()
             db.execute_query("SELECT 1")
             storage_ready = True
-        except Exception:
-            try:
-                storage_path = Path("monitoring/predictions")
-                storage_path.mkdir(parents=True, exist_ok=True)
-                test_file = storage_path / ".ready_check"
-                test_file.touch(exist_ok=True)
-                storage_ready = True
-            except Exception as e:
-                logger.warning("Readiness check: storage inaccessible: %s", e)
-                storage_ready = False
+        except Exception as e:
+            logger.warning("Readiness check: PostgreSQL not reachable: %s", e)
+            storage_ready = False
 
     is_ready = model_ready and storage_ready
     checks = {
@@ -375,7 +386,7 @@ async def ready():
         if not model_ready:
             unready_reasons.append("Model is not loaded")
         if not storage_ready:
-            unready_reasons.append("Prediction storage is not accessible")
+            unready_reasons.append("Prediction storage (PostgreSQL) is not accessible")
 
         raise HTTPException(
             status_code=503,
@@ -398,7 +409,12 @@ async def ready():
 async def model_info():
     """
     Get current active Production model metadata.
+
+    Applies the same refresh check as /predict (at most once per MODEL_REFRESH_SECONDS),
+    so after a promotion this endpoint reports the new version without needing traffic.
     """
+    check_and_reload_model_if_needed()
+
     if model is None:
         raise HTTPException(status_code=503, detail="Model not loaded")
 
@@ -413,6 +429,7 @@ async def model_info():
                     model_name=MODEL_NAME,
                     model_version=str(model_version),
                     model_stage=PRODUCTION_STAGE,
+                    decision_threshold=decision_threshold,
                     model_uri=model_uri,
                     run_id=version_info.run_id,
                     creation_timestamp=version_info.creation_timestamp,
@@ -425,6 +442,7 @@ async def model_info():
         model_name=MODEL_NAME,
         model_version=str(model_version),
         model_stage=PRODUCTION_STAGE,
+        decision_threshold=decision_threshold,
     )
 
 
@@ -443,19 +461,15 @@ async def predict(input_data: PredictionInput, request: Request):
     request_id = getattr(request.state, "request_id", None) or f"req_{uuid.uuid4().hex[:12]}"
 
     try:
-        from src.features.schema import FEATURE_COLUMNS
-
-        # Prepare features (canonical ordering matching training)
+        # Prepare features: a DataFrame in the canonical column order used in training
+        # (column names avoid sklearn's "X does not have valid feature names" warning)
         input_dict = input_data.dict()
-        df_features = pd.DataFrame([input_dict])[FEATURE_COLUMNS]
-        features = df_features.to_numpy()
+        features = pd.DataFrame([input_dict])[FEATURE_COLUMNS]
 
-        # Predict
-        preds = np.asarray(model.predict(features))
-        prediction = int(preds[0])
-
+        # Predict: probability of default, then 0/1 at the model's own decision threshold
         probs = np.asarray(model.predict_proba(features))
         probability = float(probs[0, 1] if probs.ndim == 2 else probs[1])
+        prediction = int(probability >= decision_threshold)
 
         # Generate unique prediction ID correlated with request
         timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
@@ -548,7 +562,13 @@ async def monitoring_stats():
 
         recent = repo.get_recent_predictions(days=30)
         if not recent:
-            return {"status": "no_predictions", "message": "No recent predictions found"}
+            return {
+                "status": "no_recent_predictions",
+                "total_predictions": total_count,
+                "message": (
+                    f"No predictions in the last 30 days ({total_count} older predictions stored)"
+                ),
+            }
 
         df = pd.DataFrame(recent)
         recent_100 = df.head(100)
@@ -558,6 +578,7 @@ async def monitoring_stats():
             prob_std = 0.0
 
         return {
+            "status": "ok",
             "total_predictions": total_count,
             "recent_100": {
                 "count": len(recent_100),

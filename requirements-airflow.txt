@@ -1,0 +1,6 @@
+# Airflow image only (Dockerfile.airflow). Not for the host or the API/monitoring images.
+# apache-airflow==2.7.3 requires Python <3.12; the image provides Python 3.10.
+-r requirements.txt
+
+apache-airflow==2.7.3
+apache-airflow-providers-docker==3.8.0

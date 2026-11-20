@@ -51,7 +51,7 @@ class LabelStore:
             label_timestamp=label_timestamp,
             days_delayed=days_delayed,
         )
-        logger.info(f"Stored label for {prediction_id} in PostgreSQL: {true_label}")
+        logger.debug(f"Stored label for {prediction_id} in PostgreSQL: {true_label}")
 
     def get_labeled_predictions(
         self, predictions_df: Optional[pd.DataFrame] = None

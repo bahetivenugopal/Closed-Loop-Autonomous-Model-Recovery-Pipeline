@@ -1,29 +1,39 @@
 """
-Phase 5 evaluation audit.
+Evaluation audit: totals that show what the self-healing loop has done so far.
 
-Collects interview-ready evidence after demo runs:
-- prediction and label volumes
-- label coverage
+Collects:
+- prediction and label volumes, label coverage
 - latest drift summary details
 - drift injection event counts
-- retraining decision counts
-- current production model and recent metrics from MLflow
+- retraining decision counts (retraining_decisions table, the source of truth;
+  the JSON audit files in monitoring/retraining/decisions are shown as secondary info)
+- current production model and its key metrics from MLflow
+
+Usage (inside the API container):
+    docker compose exec api python scripts/scenarios/evaluation_audit.py
+The scenario runner (run_scenario.py) calls main() at the end of a run.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import sys
 from pathlib import Path
 from typing import Dict, Any
 
-import mlflow
-import pandas as pd
+sys.path.append("/app")
+
+import mlflow  # noqa: E402
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 )
 logger = logging.getLogger(__name__)
+
+SUMMARIES_DIR = Path("/app/monitoring/reports/drift_reports")
+DRIFT_LOG_PATH = Path("/app/monitoring/drift_injections/drift_log.json")
+DECISIONS_DIR = Path("/app/monitoring/retraining/decisions")
 
 
 def _safe_read_json(path: Path) -> Dict[str, Any]:
@@ -36,10 +46,15 @@ def _safe_read_json(path: Path) -> Dict[str, Any]:
 
 def main() -> None:
     logger.info("=" * 80)
-    logger.info("PHASE 5 EVALUATION AUDIT")
+    logger.info("EVALUATION AUDIT")
     logger.info("=" * 80)
 
-    from src.storage.repositories import PredictionsRepository, LabelsRepository
+    from src.config import settings
+    from src.storage.repositories import (
+        LabelsRepository,
+        PredictionsRepository,
+        RetrainingDecisionsRepository,
+    )
 
     pred_repo = PredictionsRepository()
     label_repo = LabelsRepository()
@@ -55,48 +70,40 @@ def main() -> None:
     logger.info("Coverage: %.1f%%", coverage_pct)
 
     logger.info("\n[2/6] Drift summaries")
-    drift_summaries = sorted(summaries_dir.glob("drift_summary_*.json"))
-    logger.info("Drift summary files: %s", len(drift_summaries))
+    drift_summaries = sorted(SUMMARIES_DIR.glob("drift_summary_*.json"))
+    logger.info("Drift summary files: %s (kept on disk)", len(drift_summaries))
 
     latest_summary = _safe_read_json(drift_summaries[-1]) if drift_summaries else {}
     if latest_summary:
         logger.info(
-            "Latest drift_share: %.3f | num_drifted_features: %s/%s",
+            "Latest drift_share: %.3f | num_drifted_features: %s/%s | reference: %s",
             float(latest_summary.get("drift_share", 0.0)),
             latest_summary.get("num_drifted_features", 0),
             latest_summary.get("num_features_evaluated", "?"),
+            latest_summary.get("reference_version", "base"),
         )
 
     logger.info("\n[3/6] Drift injections")
-    drift_log = _safe_read_json(drift_log_path)
+    drift_log = _safe_read_json(DRIFT_LOG_PATH)
     events = drift_log.get("drift_events", []) if isinstance(drift_log, dict) else []
     logger.info("Drift injection events logged: %s", len(events))
 
-    logger.info("\n[4/6] Retraining decisions")
-    decision_files = sorted(decisions_dir.glob("decision_*.json"))
-    promotions = 0
-    rejections = 0
-    failures = 0
-
-    for decision_file in decision_files:
-        decision = _safe_read_json(decision_file)
-        action = decision.get("action")
-        if action == "promote":
-            promotions += 1
-        elif action == "reject":
-            rejections += 1
-        elif action == "promote_failed":
-            failures += 1
-
-    logger.info("Decision files: %s", len(decision_files))
-    logger.info("Promotions: %s | Rejections: %s | Promotion failures: %s", promotions, rejections, failures)
+    logger.info("\n[4/6] Retraining decisions (retraining_decisions table)")
+    counts = RetrainingDecisionsRepository().count_by_action()
+    logger.info(
+        "Train: %s | Skip: %s | Promote: %s | Reject: %s",
+        counts.get("train", 0),
+        counts.get("skip", 0),
+        counts.get("promote", 0),
+        counts.get("reject", 0),
+    )
+    decision_files = sorted(DECISIONS_DIR.glob("decision_*.json"))
+    logger.info("Audit files in %s: %s", DECISIONS_DIR, len(decision_files))
 
     logger.info("\n[5/6] Current production model")
-    import os
-
-    mlflow.set_tracking_uri(os.getenv("MLFLOW_TRACKING_URI", "http://mlflow:5000"))
+    mlflow.set_tracking_uri(settings.MLFLOW_TRACKING_URI)
     client = mlflow.tracking.MlflowClient()
-    versions = client.get_latest_versions("credit-risk-model", stages=["Production"])
+    versions = client.get_latest_versions(settings.MODEL_NAME, stages=["Production"])
 
     if versions:
         production = versions[0]
@@ -105,6 +112,7 @@ def main() -> None:
 
         run = client.get_run(production.run_id)
         metrics = run.data.metrics
+        logger.info("Decision threshold: %s", run.data.params.get("decision_threshold", "0.5"))
         interesting_keys = [
             "diagnostic_accuracy",
             "diagnostic_precision",
@@ -124,12 +132,13 @@ def main() -> None:
     else:
         logger.warning("No model in Production stage.")
 
-    logger.info("\n[6/6] Interview summary")
+    logger.info("\n[6/6] Summary")
     logger.info(
-        "Simulation evidence ready: coverage %.1f%%, drift files %s, decision files %s.",
+        "Coverage %.1f%%, %s drift summaries on disk, %s promotions and %s rejections recorded.",
         coverage_pct,
         len(drift_summaries),
-        len(decision_files),
+        counts.get("promote", 0),
+        counts.get("reject", 0),
     )
 
     logger.info("=" * 80)

@@ -18,8 +18,8 @@ COPY src ./src
 COPY scripts ./scripts
 COPY data/ ./data/
 
-# Create dirs
-RUN mkdir -p /app/data /app/models /mlflow
+# Mount point of ./mlflow (model registry artifacts, bind-mounted by docker-compose.yml)
+RUN mkdir -p /mlflow
 
 EXPOSE 8000
 CMD ["uvicorn", "src.api_mlflow:app", "--host", "0.0.0.0", "--port", "8000"]

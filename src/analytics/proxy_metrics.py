@@ -1,3 +1,10 @@
+"""
+Proxy metrics: label-free statistics of the served predictions.
+
+Positive rate, probability distribution and entropy, overall and per time window. The
+monitoring job stores the overall values in monitoring_metrics, next to the drift results.
+"""
+
 import pandas as pd
 import numpy as np
 from typing import Any, Dict, List, Union, TypedDict, cast
@@ -81,30 +88,6 @@ def compute_time_windowed_trends(
     return results
 
 
-def compute_rate_of_change(
-    current_stats: Dict[str, Any], previous_stats: Dict[str, Any], time_delta_hours: float
-) -> Dict[str, Any]:
-    if not current_stats or not previous_stats:
-        return cast(Dict[str, Any], {"status": "insufficient_data"})
-
-    positive_rate_delta = current_stats.get("positive_rate", 0) - previous_stats.get(
-        "positive_rate", 0
-    )
-    probability_mean_delta = current_stats.get("probability_mean", 0) - previous_stats.get(
-        "probability_mean", 0
-    )
-
-    return {
-        "positive_rate_change_per_hour": (
-            positive_rate_delta / time_delta_hours if time_delta_hours > 0 else 0
-        ),
-        "probability_mean_change_per_hour": (
-            probability_mean_delta / time_delta_hours if time_delta_hours > 0 else 0
-        ),
-        "time_delta_hours": time_delta_hours,
-    }
-
-
 def analyze_proxy_metrics(predictions: pd.DataFrame) -> Dict[str, Any]:
     logger.info(f"Analyzing proxy metrics for {len(predictions)} predictions")
 
@@ -119,22 +102,3 @@ def analyze_proxy_metrics(predictions: pd.DataFrame) -> Dict[str, Any]:
         f"Proxy metrics computed: {results['overall_stats'].get('num_predictions', 0)} samples"
     )
     return results
-
-
-class ProxyMetricsCalculator:
-    def __init__(self, predictions: pd.DataFrame):
-        self.predictions = predictions
-
-    def compute_overall_stats(self) -> ProxyStatsOrNoData:
-        return compute_prediction_distribution_stats(self.predictions)
-
-    def compute_entropy(self) -> float:
-        return compute_probability_entropy(self.predictions)
-
-    def compute_time_windowed_trends(
-        self, windows: List[str] = ["1H", "6H", "24H"]
-    ) -> Dict[str, Any]:
-        return compute_time_windowed_trends(self.predictions, windows)
-
-    def analyze(self) -> Dict[str, Any]:
-        return analyze_proxy_metrics(self.predictions)
